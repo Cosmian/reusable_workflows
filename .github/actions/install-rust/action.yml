@@ -30,7 +30,15 @@ runs:
         # No toolchain file: the runner/container default toolchain applies (rustup precedence);
         # a rustup we just installed has none, so give it stable.
         if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then
-          rustup toolchain install
+          # Explicit channel: bare `rustup toolchain install` is rejected by rustup < 1.28 (e.g. rust:1.79 images).
+          tc_file=rust-toolchain.toml; [ -f "$tc_file" ] || tc_file=rust-toolchain
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$tc_file")
+          [ -n "$channel" ] || channel=$(tr -d '[:space:]' < "$tc_file")
+          comp_args=()
+          for c in $(sed -n 's/^[[:space:]]*components[[:space:]]*=[[:space:]]*\[\(.*\)\].*/\1/p' "$tc_file" | tr -d '",'); do
+            comp_args+=(-c "$c")
+          done
+          rustup toolchain install "$channel" --profile minimal ${comp_args[@]+"${comp_args[@]}"}
         elif [ "$fresh" = true ]; then
           rustup default stable
         fi
