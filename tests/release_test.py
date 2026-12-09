@@ -113,6 +113,17 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('Disallowed release change', result.stderr)
         self.assertEqual(self.git('ls-remote', 'origin'), before)
 
+    def test_create_commit_allows_listed_file_deletion(self):
+        self.git('switch', 'develop')
+        (self.work / 'version').unlink()
+        patch = self.git('diff', '--binary')
+        (Path(self.temp.name) / 'release.patch').write_text(patch + '\n')
+        self.git('restore', 'version')
+        self.git('branch', '-D', 'release/1.2.3')
+        result = self.create_commit('version')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.work / 'version').exists())
+
     def test_create_commit_rejects_symlink(self):
         self.git('switch', 'develop')
         (self.work / 'link').symlink_to('version')

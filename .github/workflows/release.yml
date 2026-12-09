@@ -211,10 +211,15 @@ jobs:
               sys.exit("No version changes found.")
           for status, raw_path in entries:
               path = os.fsdecode(raw_path)
-              if status not in (b"A", b"M") or path not in allowed:
+              if status not in (b"A", b"M", b"D") or path not in allowed:
                   sys.exit(f"Disallowed release change: {status!r} {path!r}")
-              stage = subprocess.check_output(["git", "ls-files", "--stage", "--", path])
-              if not stage.startswith((b"100644 ", b"100755 ")):
+              command = (
+                  ["git", "ls-tree", "HEAD", "--", path]
+                  if status == b"D"
+                  else ["git", "ls-files", "--stage", "--", path]
+              )
+              entry = subprocess.check_output(command)
+              if not entry.startswith((b"100644 ", b"100755 ")):
                   sys.exit(f"Release change must be a regular file: {path!r}")
           PY
           git config user.name "github-actions[bot]"
