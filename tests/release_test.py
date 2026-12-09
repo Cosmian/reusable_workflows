@@ -56,7 +56,7 @@ class ReleaseTest(unittest.TestCase):
         return subprocess.run(
             ['bash', '-c', script],
             cwd=self.work,
-            env=os.environ | env,
+            env=os.environ | {'ALLOW_UNCHANGED': 'false'} | env,
             text=True,
             capture_output=True,
         )
@@ -85,18 +85,35 @@ class ReleaseTest(unittest.TestCase):
         self.git('restore', 'version')
         self.git('branch', '-D', 'release/1.2.3')
 
-    def create_commit(self, allowed_paths):
+    def create_commit(self, allowed_paths, allow_unchanged='false', version='1.2.3'):
         return self.run_step(
             'Validate and commit version changes without credentials',
             {
-                'VERSION': '1.2.3',
+                'VERSION': version,
                 'ALLOWED_PATHS': allowed_paths,
+                'ALLOW_UNCHANGED': allow_unchanged,
                 'BASE_SHA': self.git('rev-parse', 'HEAD'),
                 'RUNNER_TEMP': self.temp.name,
                 'GITHUB_OUTPUT': str(Path(self.temp.name) / 'output'),
             },
             'Push new release branch',
         )
+
+    def test_create_commit_allows_explicitly_prepared_version(self):
+        self.git('switch', 'develop')
+        self.git('branch', '-D', 'release/1.2.3')
+        (Path(self.temp.name) / 'release.patch').write_text('')
+        result = self.create_commit('version', 'true', '1.2.2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('show', 'HEAD:version'), '1.2.2')
+        self.assertEqual(self.git('diff', '--name-only', 'HEAD^', 'HEAD'), '')
+
+    def test_create_commit_rejects_empty_patch_without_opt_in(self):
+        self.git('switch', 'develop')
+        self.git('branch', '-D', 'release/1.2.3')
+        (Path(self.temp.name) / 'release.patch').write_text('')
+        result = self.create_commit('version')
+        self.assertNotEqual(result.returncode, 0)
 
     def test_create_commit_accepts_only_allowed_file(self):
         self.prepare_patch()
@@ -195,14 +212,64 @@ class ReleaseTest(unittest.TestCase):
             self.git('ls-remote', '--heads', 'origin', 'release/1.2.3'), ''
         )
 
+    def test_finishes_an_already_prepared_release(self):
+        self.git('push', 'origin', '--delete', 'release/1.2.3')
+        self.git('switch', 'develop')
+        self.git('branch', '-D', 'release/1.2.3')
+        scripts = self.work / '.github/scripts/release'
+        scripts.mkdir(parents=True)
+        (scripts / 'prepare.sh').write_text('set -eu\n')
+        (scripts / 'verify.sh').write_text(
+            'set -eu\n[ "$(cat version)" = "$NEW_VERSION" ]\n'
+        )
+        self.git('add', '.github')
+        self.git('commit', '-m', 'add release adapters')
+        self.git('push', 'origin', 'develop')
+        base = self.git('rev-parse', 'HEAD')
+        result = self.run_step(
+            'Prepare and verify version changes',
+            {
+                'OLD_VERSION': '1.2.2',
+                'NEW_VERSION': '1.2.2',
+                'RELEASE_PACKAGE': '',
+                'BASE_SHA': base,
+                'RUNNER_TEMP': self.temp.name,
+                'ALLOW_UNCHANGED': 'true',
+            },
+            'Upload version changes',
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.create_commit('version', 'true', '1.2.2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.release_sha = self.git('rev-parse', 'HEAD')
+        result = self.run_step(
+            'Push new release branch',
+            {
+                'VERSION': '1.2.2',
+                'RELEASE_TOKEN': 'test-token',
+                'RUNNER_TEMP': self.temp.name,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.finish(version='1.2.2', base_sha=base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin', '--prune', '--tags')
+        self.assertEqual(self.git('show', 'origin/main:version'), '1.2.2')
+        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.2')
+        self.assertEqual(
+            self.git('rev-parse', '1.2.2^{}'), self.git('rev-parse', 'origin/main')
+        )
+
     def test_release_input_validation(self):
-        for old, new, branch, package, prefix, valid in (
-            ('1.2.2', '1.2.3', 'develop', '', '', True),
-            ('1.2.2', '1.2.3', 'main', 'base', 'base/v', True),
-            ('1.2.2', '1.2.2', 'develop', '', '', False),
-            ('1.2.2', '1.2.3;id', 'develop', '', '', False),
-            ('1.2.2', '1.2.3', 'other', '', '', False),
-            ('1.2.2', '1.2.3', 'develop', 'base', 'other/v', False),
+        for old, new, branch, package, prefix, unchanged, valid in (
+            ('1.2.2', '1.2.3', 'develop', '', '', 'false', True),
+            ('1.2.2', '1.2.3', 'main', 'base', 'base/v', 'false', True),
+            ('1.2.2', '1.2.2', 'develop', '', '', 'false', False),
+            ('1.2.2', '1.2.2', 'develop', '', '', 'true', True),
+            ('1.2.2', '1.2.3', 'develop', '', '', 'true', False),
+            ('1.2.2', '1.2.3;id', 'develop', '', '', 'false', False),
+            ('1.2.2', '1.2.3', 'other', '', '', 'false', False),
+            ('1.2.2', '1.2.3', 'develop', 'base', 'other/v', 'false', False),
         ):
             with self.subTest(
                 old=old, new=new, branch=branch, package=package, prefix=prefix
@@ -215,6 +282,7 @@ class ReleaseTest(unittest.TestCase):
                         'SOURCE_BRANCH': branch,
                         'RELEASE_PACKAGE': package,
                         'TAG_PREFIX': prefix,
+                        'ALLOW_UNCHANGED': unchanged,
                     },
                     'Check out source branch without credentials',
                 )
