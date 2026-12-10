@@ -32,6 +32,8 @@ name: Finish a Git-flow release
 # file in allowed-paths. verify.sh must fail if preparation or release checks fail.
 # Set already-prepared to true only when the target version is already present;
 # verify.sh must then confirm the current package version equals NEW_VERSION.
+# validation-workflow may name an existing workflow triggered by pushes to the
+# release branch. Its successful run for the candidate commit is required.
 # The caller owns publication triggered by the tag.
 # The token must be able to push to main, develop and tags, bypass branch protection where
 # required, and trigger downstream tag workflows. Do not update the release
@@ -54,6 +56,10 @@ on:
         description: Release the current version without requiring a version bump
         default: false
         type: boolean
+      validation-workflow:
+        description: Optional existing push workflow filename to validate the release branch
+        default: ''
+        type: string
       package:
         description: Optional package to prepare and validate
         default: ''
@@ -98,6 +104,7 @@ jobs:
           RELEASE_PACKAGE: ${{ inputs.package }}
           TAG_PREFIX: ${{ inputs.tag-prefix }}
           ALLOW_UNCHANGED: ${{ inputs.already-prepared }}
+          VALIDATION_WORKFLOW: ${{ inputs.validation-workflow }}
         run: |
           set -euo pipefail
           version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
@@ -125,6 +132,9 @@ jobs:
           if [[ "$TAG_PREFIX" == */v && "$TAG_PREFIX" != "$RELEASE_PACKAGE/v" ]]; then
             echo "Package tag prefix must match the selected package." >&2; exit 1
           fi
+          [[ -z "$VALIDATION_WORKFLOW" || "$VALIDATION_WORKFLOW" =~ ^[a-zA-Z0-9_.-]+\.ya?ml$ ]] || {
+            echo "Invalid validation workflow filename." >&2; exit 1;
+          }
 
       - name: Check out source branch without credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -281,9 +291,56 @@ jobs:
           export EXPECTED_RELEASE_REF="refs/heads/$release"
           git_auth push origin "HEAD:refs/heads/$release"
 
+  validate-branch:
+    name: Validate release branch
+    needs: create-branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for candidate CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          WORKFLOW: ${{ inputs.validation-workflow }}
+          EXPECTED_COMMIT: ${{ needs.create-branch.outputs.release-sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$WORKFLOW" ]]; then
+            echo "No candidate CI workflow configured."
+            exit 0
+          fi
+          run_id=""
+          for attempt in {1..60}; do
+            runs="$(gh api --method GET "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs" \
+              -f event=push -f branch="release/$VERSION" -f head_sha="$EXPECTED_COMMIT" -F per_page=100)"
+            run_id="$(jq -r --arg sha "$EXPECTED_COMMIT" \
+              '[.workflow_runs[] | select(.head_sha == $sha)][0].id // empty' <<< "$runs")"
+            [[ -z "$run_id" ]] || break
+            sleep 10
+          done
+          [[ -n "$run_id" ]] || {
+            echo "No candidate CI run found for $EXPECTED_COMMIT." >&2; exit 1
+          }
+          for attempt in {1..600}; do
+            result="$(gh api "repos/$GH_REPO/actions/runs/$run_id")"
+            jq -e --arg sha "$EXPECTED_COMMIT" '.head_sha == $sha' <<< "$result" >/dev/null
+            if [[ "$(jq -r '.status' <<< "$result")" == completed ]]; then
+              jq -e '.conclusion == "success"' <<< "$result" >/dev/null || {
+                echo "Candidate CI did not succeed." >&2; exit 1
+              }
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for candidate CI after $attempt attempts." >&2
+          exit 1
+
   finish:
     name: Finish release
-    needs: [prepare, create-branch]
+    needs: [prepare, create-branch, validate-branch]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -307,6 +364,7 @@ jobs:
           EXPECTED_COMMIT: ${{ needs.create-branch.outputs.release-sha }}
           BASE_SHA: ${{ needs.prepare.outputs.base-sha }}
           MAIN_SHA: ${{ needs.prepare.outputs.main-sha }}
+          VALIDATION_WORKFLOW: ${{ inputs.validation-workflow }}
         run: |
           set -euo pipefail
           : "${MAIN_SHA:?}" "${BASE_SHA:?}" "${EXPECTED_COMMIT:?}"
@@ -363,6 +421,11 @@ jobs:
           git switch --detach refs/remotes/origin/main
           git merge --no-ff --no-edit "$release_sha"
           main_sha="$(git rev-parse HEAD)"
+          if [[ -n "$VALIDATION_WORKFLOW" &&
+                "$(git rev-parse "$main_sha^{tree}")" != "$(git rev-parse "$release_sha^{tree}")" ]]; then
+            echo "Merged tree differs from the validated candidate; merge main into the source branch first." >&2
+            exit 1
+          fi
           git tag -a "$tag" -m "Release $tag" "$main_sha"
 
           updates=("$main_sha:refs/heads/main" "refs/tags/$tag:refs/tags/$tag")

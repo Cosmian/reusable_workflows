@@ -49,6 +49,7 @@ class ReleaseTest(unittest.TestCase):
     def run_step(self, name, env, next_name=None):
         contents = WORKFLOW.read_text()
         step = contents.split(f'      - name: {name}\n', 1)[1]
+        step = step.split('\n  validate-branch:\n', 1)[0]
         step = step.split('\n  finish:\n', 1)[0]
         if next_name:
             step = step.split(f'      - name: {next_name}\n', 1)[0]
@@ -56,13 +57,20 @@ class ReleaseTest(unittest.TestCase):
         return subprocess.run(
             ['bash', '-c', script],
             cwd=self.work,
-            env=os.environ | {'ALLOW_UNCHANGED': 'false'} | env,
+            env=os.environ
+            | {'ALLOW_UNCHANGED': 'false', 'VALIDATION_WORKFLOW': ''}
+            | env,
             text=True,
             capture_output=True,
         )
 
     def finish(
-        self, version='1.2.3', source_branch='develop', tag_prefix='', base_sha=None
+        self,
+        version='1.2.3',
+        source_branch='develop',
+        tag_prefix='',
+        base_sha=None,
+        validation_workflow='',
     ):
         env = {
             'VERSION': version,
@@ -72,6 +80,7 @@ class ReleaseTest(unittest.TestCase):
             'EXPECTED_COMMIT': self.release_sha,
             'BASE_SHA': base_sha or self.git('rev-parse', 'origin/main'),
             'MAIN_SHA': self.git('rev-parse', 'origin/main'),
+            'VALIDATION_WORKFLOW': validation_workflow,
             'RUNNER_TEMP': self.temp.name,
             'GITHUB_STEP_SUMMARY': str(Path(self.temp.name) / 'summary'),
         }
@@ -107,6 +116,65 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git('show', 'HEAD:version'), '1.2.2')
         self.assertEqual(self.git('diff', '--name-only', 'HEAD^', 'HEAD'), '')
+
+    def test_candidate_ci_requires_matching_successful_run(self):
+        root = Path(self.temp.name)
+        gh = root / 'gh'
+        gh.write_text(
+            '#!/usr/bin/env bash\n'
+            'case "$*" in\n'
+            '  *"/workflows/"*) printf "%s\\n" "$MOCK_RUNS";;\n'
+            '  *"/actions/runs/"*) printf "%s\\n" "$MOCK_RESULT";;\n'
+            'esac\n'
+        )
+        gh.chmod(0o755)
+        sleeper = root / 'sleep'
+        sleeper.write_text('#!/usr/bin/env bash\nexit 0\n')
+        sleeper.chmod(0o755)
+        env = {
+            'PATH': f'{root}:{os.environ["PATH"]}',
+            'VERSION': '1.2.3',
+            'WORKFLOW': 'ci.yml',
+            'GH_REPO': 'owner/repo',
+            'EXPECTED_COMMIT': 'abc123',
+            'MOCK_RUNS': '{"workflow_runs":[{"id":3,"head_sha":"abc123"}]}',
+            'MOCK_RESULT': '{"head_sha":"abc123","status":"completed","conclusion":"success"}',
+        }
+        cases = (
+            ({}, True),
+            (
+                {
+                    'MOCK_RESULT': '{"head_sha":"wrong","status":"completed","conclusion":"success"}'
+                },
+                False,
+            ),
+            (
+                {
+                    'MOCK_RESULT': '{"head_sha":"abc123","status":"completed","conclusion":"failure"}'
+                },
+                False,
+            ),
+            ({'MOCK_RUNS': '{"workflow_runs":[{"id":3,"head_sha":"wrong"}]}'}, False),
+        )
+        for overrides, valid in cases:
+            with self.subTest(overrides=overrides):
+                result = self.run_step('Wait for candidate CI', env | overrides)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    def test_candidate_ci_rejects_different_merged_tree(self):
+        self.git('switch', 'main')
+        (self.work / 'main-only').write_text('unvalidated\n')
+        self.git('add', 'main-only')
+        self.git('commit', '-m', 'change main')
+        self.git('push', 'origin', 'main')
+        before = self.git('ls-remote', 'origin')
+        result = self.finish(
+            base_sha=self.git('rev-parse', 'origin/develop'),
+            validation_workflow='ci.yml',
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Merged tree differs', result.stderr)
+        self.assertEqual(self.git('ls-remote', 'origin'), before)
 
     def test_create_commit_rejects_empty_patch_without_opt_in(self):
         self.git('switch', 'develop')
