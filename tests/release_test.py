@@ -124,6 +124,7 @@ class ReleaseTest(unittest.TestCase):
             '#!/usr/bin/env bash\n'
             'case "$*" in\n'
             '  *"/workflows/"*) printf "%s\\n" "$MOCK_RUNS";;\n'
+            '  *"/jobs"*) printf "%s\\n" "$MOCK_JOBS";;\n'
             '  *"/actions/runs/"*) printf "%s\\n" "$MOCK_RESULT";;\n'
             'esac\n'
         )
@@ -139,6 +140,7 @@ class ReleaseTest(unittest.TestCase):
             'EXPECTED_COMMIT': 'abc123',
             'MOCK_RUNS': '{"workflow_runs":[{"id":3,"head_sha":"abc123"}]}',
             'MOCK_RESULT': '{"head_sha":"abc123","status":"completed","conclusion":"success"}',
+            'MOCK_JOBS': '[{"jobs":[{"conclusion":"success"}]}]',
         }
         cases = (
             ({}, True),
@@ -154,6 +156,7 @@ class ReleaseTest(unittest.TestCase):
                 },
                 False,
             ),
+            ({'MOCK_JOBS': '[{"jobs":[{"conclusion":"skipped"}]}]'}, False),
             ({'MOCK_RUNS': '{"workflow_runs":[{"id":3,"head_sha":"wrong"}]}'}, False),
         )
         for overrides, valid in cases:

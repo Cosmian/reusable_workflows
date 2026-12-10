@@ -331,6 +331,12 @@ jobs:
               jq -e '.conclusion == "success"' <<< "$result" >/dev/null || {
                 echo "Candidate CI did not succeed." >&2; exit 1
               }
+              jobs="$(gh api --paginate --slurp --method GET \
+                "repos/$GH_REPO/actions/runs/$run_id/jobs" -F per_page=100)"
+              jq -e '[.[].jobs[] | select(.conclusion == "success")] | length > 0' \
+                <<< "$jobs" >/dev/null || {
+                echo "Candidate CI did not run any successful jobs." >&2; exit 1
+              }
               exit 0
             fi
             sleep 15
