@@ -59,6 +59,12 @@ name: Finish a Git-flow release
 # main must hold no commit (merge commits aside) that is absent from the release
 # branch: the tree of the release replaces the tree of main, so merge main into the
 # source branch first.
+#
+# This file chains release-prepare.yml, a validation job and release-finish.yml.
+# A caller that must run its own jobs on release/X.Y.Z between preparation and
+# finalization (generated files, platform builds, publication checks) calls the two
+# halves directly, declares the same `concurrency` group, and passes
+# ignored-main-commits / generated-paths to release-finish.yml.
 on:
   workflow_call:
     inputs:
@@ -106,274 +112,42 @@ concurrency:
   queue: max
 
 jobs:
-  plan:
-    name: Plan the release
+  check-inputs:
+    name: Check workflow inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      resume: ${{ steps.plan.outputs.resume }}
-      base-sha: ${{ steps.plan.outputs.sha }}
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - name: Validate release inputs
+      - name: Validate the validation workflow filename
         env:
-          OLD_VERSION: ${{ inputs.old-version }}
-          NEW_VERSION: ${{ inputs.version }}
-          SOURCE_BRANCH: ${{ inputs.source-branch }}
-          RELEASE_PACKAGE: ${{ inputs.package }}
-          TAG_PREFIX: ${{ inputs.tag-prefix }}
-          ALLOW_UNCHANGED: ${{ inputs.already-prepared }}
           VALIDATION_WORKFLOW: ${{ inputs.validation-workflow }}
         run: |
           set -euo pipefail
-          version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          [[ "$OLD_VERSION" =~ $version_pattern && "$NEW_VERSION" =~ $version_pattern ]] || {
-            echo "Both versions must be in X.Y.Z format." >&2; exit 1;
-          }
-          if [[ "$ALLOW_UNCHANGED" == true ]]; then
-            [[ "$OLD_VERSION" == "$NEW_VERSION" ]] || {
-              echo "An already-prepared release requires matching versions." >&2; exit 1;
-            }
-          else
-            [[ "$OLD_VERSION" != "$NEW_VERSION" ]] || {
-              echo "The old and new versions must differ." >&2; exit 1;
-            }
-          fi
-          [[ "$SOURCE_BRANCH" == main || "$SOURCE_BRANCH" == develop ]] || {
-            echo "Source branch must be main or develop." >&2; exit 1;
-          }
-          [[ -z "$RELEASE_PACKAGE" || "$RELEASE_PACKAGE" =~ ^[a-z][a-z0-9_-]*$ ]] || {
-            echo "Invalid package name." >&2; exit 1;
-          }
-          [[ -z "$TAG_PREFIX" || "$TAG_PREFIX" == v || "$TAG_PREFIX" =~ ^[a-z][a-z0-9_-]*/v$ ]] || {
-            echo "Invalid tag prefix." >&2; exit 1;
-          }
-          if [[ "$TAG_PREFIX" == */v && "$TAG_PREFIX" != "$RELEASE_PACKAGE/v" ]]; then
-            echo "Package tag prefix must match the selected package." >&2; exit 1
-          fi
           [[ -z "$VALIDATION_WORKFLOW" || "$VALIDATION_WORKFLOW" =~ ^[a-zA-Z0-9_.-]+\.ya?ml$ ]] || {
             echo "Invalid validation workflow filename." >&2; exit 1;
           }
 
-      - name: Check out source branch without credentials
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.source-branch }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      # A pushed tag with a remaining release branch means a previous run failed
-      # while finalizing: only the missing finalization steps must run.
-      - name: Detect a release to resume
-        id: plan
-        env:
-          VERSION: ${{ inputs.version }}
-          TAG_PREFIX: ${{ inputs.tag-prefix }}
-        run: |
-          set -euo pipefail
-          tag="$TAG_PREFIX$VERSION"
-          release="refs/remotes/origin/release/$VERSION"
-          resume=false
-          if git show-ref --verify --quiet "refs/tags/$tag"; then
-            git show-ref --verify --quiet "$release" || {
-              echo "Release $tag already exists and its branch is gone: nothing to resume." >&2
-              exit 1
-            }
-            git merge-base --is-ancestor "$release" "refs/tags/$tag^{commit}" || {
-              echo "Tag $tag does not contain release/$VERSION; resolve manually." >&2
-              exit 1
-            }
-            resume=true
-          fi
-          echo "resume=$resume" >> "$GITHUB_OUTPUT"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
   prepare:
-    name: Prepare and verify release
-    needs: plan
-    if: needs.plan.outputs.resume != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    name: Prepare
+    needs: check-inputs
     permissions:
       contents: read
-    steps:
-      - name: Check out source branch without credentials
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.source-branch }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Prepare and verify version changes
-        env:
-          OLD_VERSION: ${{ inputs.old-version }}
-          NEW_VERSION: ${{ inputs.version }}
-          RELEASE_PACKAGE: ${{ inputs.package }}
-          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
-          ALLOW_UNCHANGED: ${{ inputs.already-prepared }}
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || {
-            echo "Source branch changed since planning; restart the release." >&2; exit 1;
-          }
-          bash .github/scripts/release/prepare.sh
-          bash .github/scripts/release/verify.sh
-          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || {
-            echo "Preparation must not create commits." >&2; exit 1;
-          }
-          git add --all
-          git diff --cached --no-ext-diff --no-textconv --binary > "$RUNNER_TEMP/release.patch"
-          [[ -s "$RUNNER_TEMP/release.patch" || "$ALLOW_UNCHANGED" == true ]] || {
-            echo "Preparation did not change any tracked files." >&2; exit 1;
-          }
-
-      - name: Upload version changes
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-patch
-          path: ${{ runner.temp }}/release.patch
-          if-no-files-found: error
-
-  create-branch:
-    name: Create or update release branch
-    needs: [plan, prepare]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      release-sha: ${{ steps.commit.outputs.sha }}
-    steps:
-      - name: Check out preparation base
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ inputs.source-branch }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Download version changes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: release-patch
-          path: ${{ runner.temp }}
-
-      # An existing release branch (restart) receives the changes on top of its tip:
-      # already present changes are skipped, a conflict stops the run.
-      - name: Validate and commit version changes without credentials
-        id: commit
-        env:
-          VERSION: ${{ inputs.version }}
-          ALLOWED_PATHS: ${{ inputs.allowed-paths }}
-          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
-          ALLOW_UNCHANGED: ${{ inputs.already-prepared }}
-        run: |
-          set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || {
-            echo "Source branch changed since preparation; restart the release." >&2; exit 1;
-          }
-          release="release/$VERSION"
-          patch="$RUNNER_TEMP/release.patch"
-          if [[ ! -s "$patch" && "$ALLOW_UNCHANGED" != true ]]; then
-            echo "Empty release patch without already-prepared opt-in." >&2; exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          existing=false
-          old_sha=0000000000000000000000000000000000000000
-          if git show-ref --verify --quiet "refs/remotes/origin/$release"; then
-            existing=true
-            old_sha="$(git rev-parse "refs/remotes/origin/$release")"
-            git switch -c "$release" "refs/remotes/origin/$release"
-          else
-            git switch -c "$release"
-          fi
-          if [[ -s "$patch" ]]; then
-            if [[ "$existing" == true ]] && git apply --reverse --check "$patch" 2>/dev/null; then
-              echo "The version changes are already on $release."
-            else
-              git apply --index "$patch" || {
-                echo "The version changes do not apply onto $release; resolve manually." >&2
-                exit 1
-              }
-            fi
-          fi
-          python3 - <<'PY'
-          import os
-          import subprocess
-          import sys
-
-          allowed = set(os.environ["ALLOWED_PATHS"].splitlines())
-          result = subprocess.check_output(
-              ["git", "diff", "--cached", "--name-status", "--no-renames", "-z"]
-          ).split(b"\0")
-          entries = list(zip(result[0::2], result[1::2]))
-          for status, raw_path in entries:
-              path = os.fsdecode(raw_path)
-              if status not in (b"A", b"M", b"D") or path not in allowed:
-                  sys.exit(f"Disallowed release change: {status!r} {path!r}")
-              command = (
-                  ["git", "ls-tree", "HEAD", "--", path]
-                  if status == b"D"
-                  else ["git", "ls-files", "--stage", "--", path]
-              )
-              entry = subprocess.check_output(command)
-              if not entry.startswith((b"100644 ", b"100755 ")):
-                  sys.exit(f"Release change must be a regular file: {path!r}")
-          PY
-          if [[ "$existing" != true ]]; then
-            git commit --allow-empty -m "build: prepare release $VERSION"
-          elif ! git diff --cached --quiet; then
-            git commit -m "build: prepare release $VERSION"
-          fi
-          {
-            echo "sha=$(git rev-parse HEAD)"
-            echo "old-sha=$old_sha"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Push release branch
-        env:
-          VERSION: ${{ inputs.version }}
-          RELEASE_TOKEN: ${{ secrets.token }}
-          OLD_SHA: ${{ steps.commit.outputs.old-sha }}
-        run: |
-          set -euo pipefail
-          release="release/$VERSION"
-          if [[ "$(git rev-parse HEAD)" == "$OLD_SHA" ]]; then
-            echo "$release is already up to date."
-            exit 0
-          fi
-          encoded="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$encoded"
-          git_auth() {
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded" GIT_TERMINAL_PROMPT=0 git "$@"
-          }
-          # The remote branch must still be where this run found it (absent or at OLD_SHA).
-          mkdir -p "$RUNNER_TEMP/create-hooks"
-          cat > "$RUNNER_TEMP/create-hooks/pre-push" <<'HOOK'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          found=false
-          while read -r local_ref local_sha remote_ref remote_sha; do
-            if [[ "$remote_ref" == "$EXPECTED_RELEASE_REF" ]]; then
-              found=true
-              if [[ "$remote_sha" != "$EXPECTED_OLD_SHA" ]]; then
-                echo "Release branch changed during preparation." >&2
-                exit 1
-              fi
-            fi
-          done
-          [[ "$found" == true ]] || { echo "Release branch missing from push." >&2; exit 1; }
-          HOOK
-          chmod +x "$RUNNER_TEMP/create-hooks/pre-push"
-          export EXPECTED_RELEASE_REF="refs/heads/$release"
-          export EXPECTED_OLD_SHA="$OLD_SHA"
-          git_auth -c core.hooksPath="$RUNNER_TEMP/create-hooks" push origin "HEAD:refs/heads/$release"
+    uses: ./.github/workflows/release-prepare.yml
+    with:
+      old-version: ${{ inputs.old-version }}
+      version: ${{ inputs.version }}
+      already-prepared: ${{ inputs.already-prepared }}
+      package: ${{ inputs.package }}
+      allowed-paths: ${{ inputs.allowed-paths }}
+      source-branch: ${{ inputs.source-branch }}
+      tag-prefix: ${{ inputs.tag-prefix }}
+    secrets:
+      token: ${{ secrets.token }}
 
   validate-branch:
     name: Validate release branch
-    needs: create-branch
+    needs: prepare
+    if: needs.prepare.outputs.resume != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
@@ -385,7 +159,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ inputs.version }}
           WORKFLOW: ${{ inputs.validation-workflow }}
-          EXPECTED_COMMIT: ${{ needs.create-branch.outputs.release-sha }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.release-sha }}
         run: |
           set -euo pipefail
           if [[ -z "$WORKFLOW" ]]; then
@@ -425,197 +199,19 @@ jobs:
           exit 1
 
   finish:
-    name: Finish release
-    needs: [plan, create-branch, validate-branch]
+    name: Finish
+    needs: [prepare, validate-branch]
     if: >-
-      !cancelled() && needs.plan.result == 'success' &&
-      (needs.plan.outputs.resume == 'true' || needs.validate-branch.result == 'success')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.resume == 'true' || needs.validate-branch.result == 'success')
     permissions:
       contents: read
-    env:
-      VERSION: ${{ inputs.version }}
-      SOURCE_BRANCH: ${{ inputs.source-branch }}
-      TAG_PREFIX: ${{ inputs.tag-prefix }}
-      EXPECTED_COMMIT: ${{ needs.create-branch.outputs.release-sha }}
-    steps:
-      - name: Check out main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Prepare git authentication
-        run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/git-auth.sh" <<'AUTH'
-          git_auth() {
-            local encoded
-            encoded="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
-            echo "::add-mask::$encoded"
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded" GIT_TERMINAL_PROMPT=0 git "$@"
-          }
-          AUTH
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      # Fails before any ref is changed when the release cannot be finalized.
-      - name: Verify the release state
-        env:
-          RELEASE_TOKEN: ${{ secrets.token }}
-          RESUME: ${{ needs.plan.outputs.resume }}
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/git-auth.sh"
-          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Expected version in X.Y.Z format." >&2
-            exit 1
-          fi
-          if [[ "$SOURCE_BRANCH" != main && "$SOURCE_BRANCH" != develop ]]; then
-            echo "Source branch must be main or develop." >&2
-            exit 1
-          fi
-          if [[ -n "$TAG_PREFIX" && "$TAG_PREFIX" != v && ! "$TAG_PREFIX" =~ ^[a-z][a-z0-9_-]*/v$ ]]; then
-            echo "Tag prefix must be empty, v, or crate-name/v." >&2
-            exit 1
-          fi
-          release="release/$VERSION"
-          refs=(+refs/heads/main:refs/remotes/origin/main
-            "+refs/heads/$release:refs/remotes/origin/$release")
-          if [[ "$SOURCE_BRANCH" == develop ]]; then
-            refs+=(+refs/heads/develop:refs/remotes/origin/develop)
-          fi
-          git_auth fetch origin "${refs[@]}" --tags
-          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
-          if [[ "$RESUME" != true && "$release_sha" != "$EXPECTED_COMMIT" ]]; then
-            echo "$release changed after validation; no refs were changed." >&2
-            exit 1
-          fi
-          if [[ "$SOURCE_BRANCH" == develop ]] &&
-             ! git merge-base --is-ancestor "$release_sha" refs/remotes/origin/develop &&
-             ! git merge-tree --write-tree --quiet refs/remotes/origin/develop "$release_sha" >/dev/null; then
-            echo "$release conflicts with develop; merge them manually, then restart." >&2
-            exit 1
-          fi
-
-      # main takes the exact tree of the release (like the KMS): main only holds previous
-      # releases, whose files would conflict with the regenerated ones.
-      - name: Merge the release into main
-        env:
-          RELEASE_TOKEN: ${{ secrets.token }}
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/git-auth.sh"
-          release="release/$VERSION"
-          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
-          if git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main; then
-            echo "main already contains $release; skipping."
-            exit 0
-          fi
-          extra="$(git log --no-merges --format='%h %s' "$release_sha..refs/remotes/origin/main")"
-          if [[ -n "$extra" ]]; then
-            echo "main has commits absent from $release; merge main into the source branch first:" >&2
-            echo "$extra" >&2
-            exit 1
-          fi
-          git switch --detach refs/remotes/origin/main
-          git merge --no-ff --no-commit -s ours "$release_sha"
-          git read-tree -u --reset "$release_sha"
-          git commit -m "build: merge $release into main"
-          git diff --quiet HEAD "$release_sha" || {
-            echo "The merged tree differs from the validated release." >&2
-            exit 1
-          }
-          git_auth push origin HEAD:refs/heads/main
-          echo "Merged $release into main."
-
-      - name: Tag the release
-        env:
-          RELEASE_TOKEN: ${{ secrets.token }}
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/git-auth.sh"
-          release="release/$VERSION"
-          tag="$TAG_PREFIX$VERSION"
-          if git_auth ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            echo "Tag $tag already exists; skipping."
-            exit 0
-          fi
-          git_auth fetch origin +refs/heads/main:refs/remotes/origin/main
-          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
-          # The first main commit that contains the release, even if main moved since.
-          merge_sha="$(git rev-list --first-parent --ancestry-path \
-            "$release_sha..refs/remotes/origin/main" | tail -n 1)"
-          [[ -n "$merge_sha" ]] || {
-            echo "main does not contain $release; refusing to tag." >&2
-            exit 1
-          }
-          git tag -a "$tag" -m "Release $tag" "$merge_sha"
-          git_auth push origin "refs/tags/$tag"
-          echo "Tagged $tag on $merge_sha."
-
-      - name: Merge the release into develop
-        if: inputs.source-branch == 'develop'
-        env:
-          RELEASE_TOKEN: ${{ secrets.token }}
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/git-auth.sh"
-          release="release/$VERSION"
-          git_auth fetch origin +refs/heads/develop:refs/remotes/origin/develop
-          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
-          if git merge-base --is-ancestor "$release_sha" refs/remotes/origin/develop; then
-            echo "develop already contains $release; skipping."
-            exit 0
-          fi
-          git switch --detach refs/remotes/origin/develop
-          git merge --no-ff -m "build: merge $release into develop" "$release_sha"
-          git_auth push origin HEAD:refs/heads/develop
-          echo "Merged $release into develop."
-
-      - name: Delete the finished release branch
-        env:
-          RELEASE_TOKEN: ${{ secrets.token }}
-        run: |
-          set -euo pipefail
-          source "$RUNNER_TEMP/git-auth.sh"
-          release="release/$VERSION"
-          if ! git_auth ls-remote --exit-code --heads origin "refs/heads/$release" >/dev/null 2>&1; then
-            echo "$release is already deleted; skipping."
-            exit 0
-          fi
-          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
-          # The branch must still be where this run left it.
-          mkdir -p "$RUNNER_TEMP/release-hooks"
-          cat > "$RUNNER_TEMP/release-hooks/pre-push" <<'HOOK'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          found=false
-          while read -r local_ref local_sha remote_ref remote_sha; do
-            if [[ "$remote_ref" == "$EXPECTED_RELEASE_REF" ]]; then
-              found=true
-              if [[ "$local_ref" != "(delete)" || "$remote_sha" != "$EXPECTED_RELEASE_SHA" ]]; then
-                echo "Release branch changed during finalization." >&2
-                exit 1
-              fi
-            fi
-          done
-          if [[ "$found" != true ]]; then
-            echo "Release branch deletion missing from push." >&2
-            exit 1
-          fi
-          HOOK
-          chmod +x "$RUNNER_TEMP/release-hooks/pre-push"
-          export EXPECTED_RELEASE_REF="refs/heads/$release"
-          export EXPECTED_RELEASE_SHA="$release_sha"
-          git_auth -c core.hooksPath="$RUNNER_TEMP/release-hooks" push origin ":refs/heads/$release"
-          echo "Deleted $release."
-
-      - name: Summary
-        run: |
-          printf 'Release %s finished: merged into main%s, tagged %s, branch deleted.\n' \
-            "$VERSION" "$([[ "$SOURCE_BRANCH" == develop ]] && printf ' and develop')" \
-            "$TAG_PREFIX$VERSION" >> "$GITHUB_STEP_SUMMARY"
+    uses: ./.github/workflows/release-finish.yml
+    with:
+      version: ${{ inputs.version }}
+      source-branch: ${{ inputs.source-branch }}
+      tag-prefix: ${{ inputs.tag-prefix }}
+      resume: ${{ needs.prepare.outputs.resume }}
+      expected-commit: ${{ needs.prepare.outputs.release-sha }}
+    secrets:
+      token: ${{ secrets.token }}

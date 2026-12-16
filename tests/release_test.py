@@ -9,7 +9,9 @@ import textwrap
 import unittest
 from pathlib import Path
 
-WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/release.yml'
+WORKFLOWS = Path(__file__).resolve().parents[1] / '.github/workflows'
+WORKFLOW = WORKFLOWS / 'release.yml'
+STEP_FILES = ('release.yml', 'release-prepare.yml', 'release-finish.yml')
 
 
 class ReleaseTest(unittest.TestCase):
@@ -48,7 +50,11 @@ class ReleaseTest(unittest.TestCase):
         ).stdout.strip()
 
     def run_step(self, name, env, cwd=None):
-        contents = WORKFLOW.read_text()
+        contents = next(
+            text
+            for text in ((WORKFLOWS / file).read_text() for file in STEP_FILES)
+            if f'      - name: {name}\n' in text
+        )
         step = contents.split(f'      - name: {name}\n', 1)[1]
         step = re.split(
             r'\n      - (?:name|uses):|\n      #|\n  [a-z][a-z-]*:\n', step
@@ -77,6 +83,8 @@ class ReleaseTest(unittest.TestCase):
         tag_prefix='',
         resume='false',
         expected=None,
+        ignored='',
+        generated='',
     ):
         """Run the finalization steps in order and return the first failure, else the last result."""
         env = {
@@ -87,6 +95,8 @@ class ReleaseTest(unittest.TestCase):
             'EXPECTED_COMMIT': expected
             or self.git('rev-parse', f'origin/release/{version}'),
             'RESUME': resume,
+            'IGNORED_MAIN_COMMITS': ignored,
+            'GENERATED_PATHS': generated,
         }
         steps = [
             'Prepare git authentication',
@@ -380,6 +390,96 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('conflicts with develop', result.stderr)
         self.assertEqual(self.remote_refs(), before)
 
+    def conflicting_generated_release(self, develop_files=None):
+        """release/1.2.4 and develop both rewrite hashes/a.sha256; develop may add more files."""
+        self.git('switch', 'develop')
+        (self.work / 'hashes').mkdir()
+        (self.work / 'hashes/a.sha256').write_text('base\n')
+        self.git('add', 'hashes')
+        self.git('commit', '-m', 'add hashes')
+        self.git('push', 'origin', 'develop')
+        self.git('switch', '-c', 'release/1.2.4', 'develop')
+        (self.work / 'version').write_text('1.2.4\n')
+        (self.work / 'hashes/a.sha256').write_text('release\n')
+        self.git('commit', '-am', 'prepare release')
+        self.git('push', 'origin', 'release/1.2.4')
+        self.git('switch', 'develop')
+        (self.work / 'hashes/a.sha256').write_text('develop\n')
+        for name, content in (develop_files or {}).items():
+            (self.work / name).write_text(content)
+        self.git('add', '--all')
+        self.git('commit', '-m', 'advance develop')
+        self.git('push', 'origin', 'develop')
+
+    def test_generated_conflicts_take_the_release_version(self):
+        self.conflicting_generated_release()
+        result = self.finish(version='1.2.4', generated=r'^hashes/[a-z]+\.sha256$')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin')
+        self.assertEqual(self.git('show', 'origin/develop:hashes/a.sha256'), 'release')
+        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.4')
+
+    def test_generated_conflicts_are_refused_when_develop_differs_elsewhere(self):
+        self.conflicting_generated_release({'feature': 'only on develop\n'})
+        before = self.remote_refs()
+        result = self.finish(version='1.2.4', generated=r'^hashes/')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('conflicts with develop', result.stderr)
+        self.assertIn('feature', result.stderr)
+        self.assertEqual(self.remote_refs(), before)
+        # The merge step enforces the same rule on its own.
+        merged = self.run_step(
+            'Merge the release into develop',
+            {
+                'VERSION': '1.2.4',
+                'RELEASE_TOKEN': 'test-token',
+                'GENERATED_PATHS': r'^hashes/',
+            },
+        )
+        self.assertNotEqual(merged.returncode, 0)
+        self.assertIn('differ from the release', merged.stderr)
+
+    def test_generated_paths_do_not_hide_other_conflicts(self):
+        self.conflicting_generated_release()
+        self.git('switch', 'develop')
+        (self.work / 'version').write_text('conflicting change\n')
+        self.git('commit', '-am', 'conflict')
+        self.git('push', 'origin', 'develop')
+        for generated in ('', r'^hashes/'):
+            with self.subTest(generated=generated):
+                before = self.remote_refs()
+                result = self.finish(version='1.2.4', generated=generated)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('conflicts with develop', result.stderr)
+                self.assertEqual(self.remote_refs(), before)
+
+    def test_ignored_main_commits_do_not_block_the_merge_into_main(self):
+        self.git('switch', 'main')
+        (self.work / 'previous-release-only').write_text('x\n')
+        self.git('add', 'previous-release-only')
+        self.git('commit', '-m', 'build: add SBOM reports for 1.2.2')
+        self.git('push', 'origin', 'main')
+        pattern = r' build: (release |add SBOM reports for )'
+        result = self.finish(ignored=pattern)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin')
+        self.assertEqual(
+            self.git('rev-parse', 'origin/main^{tree}'),
+            self.git('rev-parse', f'{self.release_sha}^{{tree}}'),
+        )
+
+    def test_ignored_main_commits_still_refuse_other_commits(self):
+        self.git('switch', 'main')
+        (self.work / 'hotfix').write_text('x\n')
+        self.git('add', 'hotfix')
+        self.git('commit', '-m', 'fix: hotfix')
+        self.git('push', 'origin', 'main')
+        before = self.remote_refs()
+        result = self.finish(ignored=r' build: add SBOM reports for ')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('fix: hotfix', result.stderr)
+        self.assertEqual(self.remote_refs(), before)
+
     def test_release_branch_changed_after_validation_preserves_remote_refs(self):
         before = self.remote_refs()
         result = self.finish(expected='f' * 40)
@@ -616,6 +716,13 @@ class ReleaseTest(unittest.TestCase):
                     },
                 )
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    def test_only_the_chaining_workflow_declares_concurrency(self):
+        # A half declaring the same group as its caller would wait for its own run.
+        for name in ('release-prepare.yml', 'release-finish.yml'):
+            self.assertNotIn('\nconcurrency:', (WORKFLOWS / name).read_text(), name)
+            self.assertNotIn('\n    concurrency:', (WORKFLOWS / name).read_text(), name)
+        self.assertNotIn('\n    concurrency:', WORKFLOW.read_text())
 
     def test_releases_are_queued_never_cancelled(self):
         contents = WORKFLOW.read_text()
