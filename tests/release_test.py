@@ -2,6 +2,7 @@
 """Exercise the reusable release workflow against local Git repositories."""
 
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -46,19 +47,24 @@ class ReleaseTest(unittest.TestCase):
             ['git', *args], cwd=self.work, text=True, capture_output=True, check=check
         ).stdout.strip()
 
-    def run_step(self, name, env, next_name=None):
+    def run_step(self, name, env, cwd=None):
         contents = WORKFLOW.read_text()
         step = contents.split(f'      - name: {name}\n', 1)[1]
-        step = step.split('\n  validate-branch:\n', 1)[0]
-        step = step.split('\n  finish:\n', 1)[0]
-        if next_name:
-            step = step.split(f'      - name: {next_name}\n', 1)[0]
+        step = re.split(
+            r'\n      - (?:name|uses):|\n      #|\n  [a-z][a-z-]*:\n', step
+        )[0]
         script = textwrap.dedent(step.split('        run: |\n', 1)[1])
         return subprocess.run(
             ['bash', '-c', script],
-            cwd=self.work,
+            cwd=cwd or self.work,
             env=os.environ
-            | {'ALLOW_UNCHANGED': 'false', 'VALIDATION_WORKFLOW': ''}
+            | {
+                'ALLOW_UNCHANGED': 'false',
+                'VALIDATION_WORKFLOW': '',
+                'RUNNER_TEMP': self.temp.name,
+                'GITHUB_OUTPUT': str(Path(self.temp.name) / 'output'),
+                'GITHUB_STEP_SUMMARY': str(Path(self.temp.name) / 'summary'),
+            }
             | env,
             text=True,
             capture_output=True,
@@ -69,53 +75,92 @@ class ReleaseTest(unittest.TestCase):
         version='1.2.3',
         source_branch='develop',
         tag_prefix='',
-        base_sha=None,
-        validation_workflow='',
+        resume='false',
+        expected=None,
     ):
+        """Run the finalization steps in order and return the first failure, else the last result."""
         env = {
             'VERSION': version,
             'SOURCE_BRANCH': source_branch,
             'TAG_PREFIX': tag_prefix,
             'RELEASE_TOKEN': 'test-token',
-            'EXPECTED_COMMIT': self.release_sha,
-            'BASE_SHA': base_sha or self.git('rev-parse', 'origin/main'),
-            'MAIN_SHA': self.git('rev-parse', 'origin/main'),
-            'VALIDATION_WORKFLOW': validation_workflow,
-            'RUNNER_TEMP': self.temp.name,
-            'GITHUB_STEP_SUMMARY': str(Path(self.temp.name) / 'summary'),
+            'EXPECTED_COMMIT': expected
+            or self.git('rev-parse', f'origin/release/{version}'),
+            'RESUME': resume,
         }
-        return self.run_step('Finish release', env)
+        steps = [
+            'Prepare git authentication',
+            'Verify the release state',
+            'Merge the release into main',
+            'Tag the release',
+            'Merge the release into develop',
+            'Delete the finished release branch',
+            'Summary',
+        ]
+        if source_branch != 'develop':
+            steps.remove('Merge the release into develop')
+        self.outputs = []
+        for step in steps:
+            result = self.run_step(step, env)
+            self.outputs.append(result.stdout)
+            if result.returncode != 0:
+                return result
+        return result
 
-    def prepare_patch(self):
+    def plan(self, version='1.2.3', tag_prefix=''):
+        self.git('fetch', 'origin', '--tags', '--prune')
+        out = Path(self.temp.name) / 'output'
+        out.write_text('')
+        result = self.run_step(
+            'Detect a release to resume', {'VERSION': version, 'TAG_PREFIX': tag_prefix}
+        )
+        values = dict(
+            line.split('=', 1) for line in out.read_text().splitlines() if '=' in line
+        )
+        return result, values
+
+    def drop_release(self):
         self.git('switch', 'develop')
-        (self.work / 'version').write_text('1.2.3\n')
+        self.git('branch', '-D', 'release/1.2.3')
+        self.git('push', 'origin', '--delete', 'release/1.2.3')
+
+    def write_patch(self, content='1.2.3\n'):
+        self.git('switch', 'develop')
+        (self.work / 'version').write_text(content)
         patch = self.git('diff', '--binary')
         (Path(self.temp.name) / 'release.patch').write_text(patch + '\n')
         self.git('restore', 'version')
-        self.git('branch', '-D', 'release/1.2.3')
 
     def create_commit(self, allowed_paths, allow_unchanged='false', version='1.2.3'):
-        return self.run_step(
+        out = Path(self.temp.name) / 'output'
+        out.write_text('')
+        result = self.run_step(
             'Validate and commit version changes without credentials',
             {
                 'VERSION': version,
                 'ALLOWED_PATHS': allowed_paths,
                 'ALLOW_UNCHANGED': allow_unchanged,
                 'BASE_SHA': self.git('rev-parse', 'HEAD'),
-                'RUNNER_TEMP': self.temp.name,
-                'GITHUB_OUTPUT': str(Path(self.temp.name) / 'output'),
             },
-            'Push new release branch',
+        )
+        self.commit_outputs = dict(
+            line.split('=', 1) for line in out.read_text().splitlines() if '=' in line
+        )
+        return result
+
+    def push_release(self, old_sha, version='1.2.3'):
+        return self.run_step(
+            'Push release branch',
+            {'VERSION': version, 'RELEASE_TOKEN': 'test-token', 'OLD_SHA': old_sha},
         )
 
-    def test_create_commit_allows_explicitly_prepared_version(self):
+    def remote_refs(self):
+        return self.git('ls-remote', 'origin')
+
+    def use_existing_release(self):
+        """Mimic a fresh CI checkout: no local release branch, remote one present."""
         self.git('switch', 'develop')
         self.git('branch', '-D', 'release/1.2.3')
-        (Path(self.temp.name) / 'release.patch').write_text('')
-        result = self.create_commit('version', 'true', '1.2.2')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git('show', 'HEAD:version'), '1.2.2')
-        self.assertEqual(self.git('diff', '--name-only', 'HEAD^', 'HEAD'), '')
 
     def test_candidate_ci_requires_matching_successful_run(self):
         root = Path(self.temp.name)
@@ -164,73 +209,348 @@ class ReleaseTest(unittest.TestCase):
                 result = self.run_step('Wait for candidate CI', env | overrides)
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
 
-    def test_candidate_ci_rejects_different_merged_tree(self):
+    # --- finalization ---------------------------------------------------
+
+    def test_finishes_release_with_the_tree_of_the_release(self):
+        result = self.finish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin', '--prune', '--tags')
+        main = self.git('rev-parse', 'origin/main')
+        self.assertEqual(self.git('rev-parse', '1.2.3^{}'), main)
+        self.assertEqual(self.git('cat-file', '-t', '1.2.3'), 'tag')
+        self.assertEqual(self.git('show', 'origin/main:version'), '1.2.3')
+        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.3')
+        self.assertEqual(self.git('rev-parse', 'origin/main^2'), self.release_sha)
+        self.assertEqual(self.git('rev-parse', 'origin/develop^2'), self.release_sha)
+        self.assertEqual(
+            self.git('rev-parse', 'origin/main^{tree}'),
+            self.git('rev-parse', f'{self.release_sha}^{{tree}}'),
+        )
+        self.assertEqual(
+            self.git('ls-remote', '--heads', 'origin', 'release/1.2.3'), ''
+        )
+
+    def test_main_takes_release_tree_even_when_main_has_other_files(self):
         self.git('switch', 'main')
-        (self.work / 'main-only').write_text('unvalidated\n')
-        self.git('add', 'main-only')
-        self.git('commit', '-m', 'change main')
+        (self.work / 'previous-release-only').write_text('x\n')
+        self.git('add', 'previous-release-only')
+        self.git('commit', '-m', 'build: add SBOM reports for 1.2.2')
         self.git('push', 'origin', 'main')
-        before = self.git('ls-remote', 'origin')
-        result = self.finish(
-            base_sha=self.git('rev-parse', 'origin/develop'),
-            validation_workflow='ci.yml',
+        # The extra non-merge commit is refused: it would be dropped from main.
+        before = self.remote_refs()
+        result = self.finish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('main has commits absent from release/1.2.3', result.stderr)
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_two_consecutive_releases(self):
+        self.assertEqual(self.finish().returncode, 0)
+        self.git('fetch', 'origin', '--prune')
+        self.git('switch', '-c', 'release/1.2.4', 'origin/develop')
+        (self.work / 'version').write_text('1.2.4\n')
+        self.git('commit', '-am', 'prepare release')
+        self.git('push', 'origin', 'release/1.2.4')
+        result = self.finish(version='1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin', '--tags')
+        self.assertEqual(self.git('show', 'origin/main:version'), '1.2.4')
+        self.assertEqual(
+            self.git('rev-parse', '1.2.4^{}'), self.git('rev-parse', 'origin/main')
+        )
+
+    def test_main_only_release_with_package_tag(self):
+        self.git('push', 'origin', '--delete', 'develop')
+        result = self.finish(source_branch='main', tag_prefix='cosmian_crypto_base/v')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin', '--tags')
+        self.assertEqual(
+            self.git('rev-parse', 'cosmian_crypto_base/v1.2.3^{}'),
+            self.git('rev-parse', 'origin/main'),
+        )
+
+    def test_restart_after_failed_develop_update_finishes_the_rest(self):
+        hook = self.remote / 'hooks/update'
+        hook.write_text('#!/bin/sh\n[ "$1" != "refs/heads/develop" ]\n')
+        hook.chmod(0o755)
+        result = self.finish()
+        self.assertNotEqual(result.returncode, 0)
+        self.git('fetch', 'origin', '--tags')
+        main = self.git('rev-parse', 'origin/main')
+        self.assertEqual(self.git('rev-parse', '1.2.3^{}'), main)
+        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.2')
+        self.assertNotEqual(
+            self.git('ls-remote', '--heads', 'origin', 'release/1.2.3'), ''
+        )
+        hook.unlink()
+        planned, values = self.plan()
+        self.assertEqual(planned.returncode, 0, planned.stderr)
+        self.assertEqual(values['resume'], 'true')
+        result = self.finish(resume='true')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin', '--prune', '--tags')
+        self.assertEqual(self.git('rev-parse', 'origin/main'), main)
+        self.assertEqual(self.git('rev-parse', '1.2.3^{}'), main)
+        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.3')
+        self.assertEqual(
+            self.git('ls-remote', '--heads', 'origin', 'release/1.2.3'), ''
+        )
+
+    def test_finalization_steps_are_skipped_when_already_done(self):
+        env = {
+            'VERSION': '1.2.3',
+            'SOURCE_BRANCH': 'develop',
+            'TAG_PREFIX': '',
+            'RELEASE_TOKEN': 'test-token',
+            'EXPECTED_COMMIT': self.release_sha,
+            'RESUME': 'false',
+        }
+        for step in (
+            'Prepare git authentication',
+            'Verify the release state',
+            'Merge the release into main',
+            'Tag the release',
+            'Merge the release into develop',
+        ):
+            self.assertEqual(self.run_step(step, env).returncode, 0, step)
+        before = self.remote_refs()
+        for step, message in (
+            ('Merge the release into main', 'already contains'),
+            ('Tag the release', 'already exists'),
+            ('Merge the release into develop', 'already contains'),
+        ):
+            result = self.run_step(step, env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(message, result.stdout)
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_deleting_an_already_deleted_branch_is_skipped(self):
+        self.assertEqual(self.finish().returncode, 0)
+        result = self.run_step(
+            'Delete the finished release branch',
+            {'VERSION': '1.2.3', 'RELEASE_TOKEN': 'test-token'},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('already deleted', result.stdout)
+
+    def test_plan_detects_resume_and_refuses_finished_or_unrelated_tags(self):
+        result, values = self.plan()
+        self.assertEqual((result.returncode, values['resume']), (0, 'false'))
+        # Tag on an unrelated commit while the branch still exists.
+        self.git('tag', '1.2.3', 'main')
+        self.git('push', 'origin', 'refs/tags/1.2.3')
+        result, _ = self.plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('does not contain release/1.2.3', result.stderr)
+        # Tag but no branch: already released.
+        self.git('push', 'origin', '--delete', 'release/1.2.3')
+        result, _ = self.plan()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('nothing to resume', result.stderr)
+
+    def test_plan_accepts_the_tag_prefix(self):
+        self.git('tag', 'cosmian_crypto_base/v1.2.3', self.release_sha)
+        self.git('push', 'origin', 'refs/tags/cosmian_crypto_base/v1.2.3')
+        result, values = self.plan(tag_prefix='cosmian_crypto_base/v')
+        self.assertEqual((result.returncode, values['resume']), (0, 'true'))
+
+    def test_missing_release_or_invalid_version_preserves_remote_refs(self):
+        before = self.remote_refs()
+        for version in ('1.2.4', '1.2.3;echo injected'):
+            with self.subTest(version=version):
+                result = self.finish(version, expected=self.release_sha)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.remote_refs(), before)
+
+    def test_invalid_branch_or_tag_prefix_preserves_remote_refs(self):
+        before = self.remote_refs()
+        for branch, prefix in [('feature', ''), ('main', '../v'), ('main', 'a;id/v')]:
+            with self.subTest(branch=branch, prefix=prefix):
+                result = self.finish(source_branch=branch, tag_prefix=prefix)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.remote_refs(), before)
+
+    def test_conflicting_develop_is_detected_before_any_ref_changes(self):
+        self.git('switch', 'develop')
+        (self.work / 'version').write_text('conflicting change\n')
+        self.git('commit', '-am', 'conflict')
+        self.git('push', 'origin', 'develop')
+        before = self.remote_refs()
+        result = self.finish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('conflicts with develop', result.stderr)
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_release_branch_changed_after_validation_preserves_remote_refs(self):
+        before = self.remote_refs()
+        result = self.finish(expected='f' * 40)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('changed after validation', result.stderr)
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_develop_moving_on_does_not_block_the_release(self):
+        self.git('switch', 'develop')
+        (self.work / 'new_file').write_text('new content\n')
+        self.git('add', 'new_file')
+        self.git('commit', '-m', 'advance develop')
+        self.git('push', 'origin', 'develop')
+        result = self.finish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git('fetch', 'origin')
+        self.assertEqual(self.git('show', 'origin/develop:new_file'), 'new content')
+        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.3')
+
+    def test_deletion_hook_rejects_moved_release_branch(self):
+        result = self.finish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        hook = Path(self.temp.name) / 'release-hooks/pre-push'
+        env = os.environ | {
+            'EXPECTED_RELEASE_REF': 'refs/heads/release/1.2.3',
+            'EXPECTED_RELEASE_SHA': self.release_sha,
+        }
+        result = subprocess.run(
+            [str(hook), 'origin', str(self.remote)],
+            input=f'(delete) {"0" * 40} refs/heads/release/1.2.3 {"f" * 40}\n',
+            env=env,
+            text=True,
+            capture_output=True,
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Merged tree differs', result.stderr)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
+        self.assertIn('changed during finalization', result.stderr)
+
+    # --- release branch creation and restart ----------------------------
+
+    def test_create_commit_allows_explicitly_prepared_version(self):
+        self.drop_release()
+        (Path(self.temp.name) / 'release.patch').write_text('')
+        result = self.create_commit('version', 'true', '1.2.2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('show', 'HEAD:version'), '1.2.2')
+        self.assertEqual(self.git('diff', '--name-only', 'HEAD^', 'HEAD'), '')
 
     def test_create_commit_rejects_empty_patch_without_opt_in(self):
-        self.git('switch', 'develop')
-        self.git('branch', '-D', 'release/1.2.3')
+        self.drop_release()
         (Path(self.temp.name) / 'release.patch').write_text('')
-        result = self.create_commit('version')
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(self.create_commit('version').returncode, 0)
 
     def test_create_commit_accepts_only_allowed_file(self):
-        self.prepare_patch()
+        self.drop_release()
+        self.write_patch()
         result = self.create_commit('version')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git('show', 'HEAD:version'), '1.2.3')
         self.assertEqual(self.git('rev-parse', '--abbrev-ref', 'HEAD'), 'release/1.2.3')
+        self.assertEqual(self.commit_outputs['old-sha'], '0' * 40)
 
     def test_create_commit_rejects_unlisted_file(self):
-        self.prepare_patch()
-        before = self.git('ls-remote', 'origin')
+        self.drop_release()
+        self.write_patch()
+        before = self.remote_refs()
         result = self.create_commit('Cargo.toml')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Disallowed release change', result.stderr)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
+        self.assertEqual(self.remote_refs(), before)
 
     def test_create_commit_allows_listed_file_deletion(self):
+        self.drop_release()
         self.git('switch', 'develop')
         (self.work / 'version').unlink()
         patch = self.git('diff', '--binary')
         (Path(self.temp.name) / 'release.patch').write_text(patch + '\n')
         self.git('restore', 'version')
-        self.git('branch', '-D', 'release/1.2.3')
         result = self.create_commit('version')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.work / 'version').exists())
 
     def test_create_commit_rejects_symlink(self):
-        self.git('switch', 'develop')
+        self.drop_release()
         (self.work / 'link').symlink_to('version')
         self.git('add', 'link')
         patch = self.git('diff', '--cached', '--binary')
         (Path(self.temp.name) / 'release.patch').write_text(patch + '\n')
         self.git('restore', '--staged', 'link')
         (self.work / 'link').unlink()
-        self.git('branch', '-D', 'release/1.2.3')
-        before = self.git('ls-remote', 'origin')
         result = self.create_commit('link')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('must be a regular file', result.stderr)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
+
+    def test_restart_skips_changes_already_on_the_release_branch(self):
+        self.use_existing_release()
+        self.write_patch()
+        result = self.create_commit('version')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('already on release/1.2.3', result.stdout)
+        self.assertEqual(self.commit_outputs['sha'], self.release_sha)
+        self.assertEqual(self.commit_outputs['old-sha'], self.release_sha)
+        pushed = self.push_release(self.release_sha)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertIn('already up to date', pushed.stdout)
+
+    def test_restart_keeps_fix_commits_of_the_release_branch(self):
+        self.git('commit', '--allow-empty', '-m', 'fix: CI')
+        self.git('push', 'origin', 'release/1.2.3')
+        fixed = self.git('rev-parse', 'HEAD')
+        self.use_existing_release()
+        self.write_patch()
+        result = self.create_commit('version')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commit_outputs['sha'], fixed)
+
+    def test_restart_adds_missing_changes_on_top_of_the_release_branch(self):
+        # A first run created the branch without the version bump.
+        self.git(
+            'push',
+            'origin',
+            f'{self.git("rev-parse", "develop")}:refs/heads/release/1.2.3',
+            '-f',
+        )
+        self.use_existing_release()
+        self.git('fetch', 'origin')
+        tip = self.git('rev-parse', 'origin/release/1.2.3')
+        self.write_patch()
+        result = self.create_commit('version')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commit_outputs['old-sha'], tip)
+        self.assertEqual(self.git('rev-parse', 'HEAD^'), tip)
+        pushed = self.push_release(tip)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertEqual(
+            self.git('ls-remote', 'origin', 'refs/heads/release/1.2.3').split()[0],
+            self.commit_outputs['sha'],
+        )
+
+    def test_restart_stops_on_conflicting_release_branch(self):
+        self.git('commit', '--amend', '-qm', 'prepare release')
+        (self.work / 'version').write_text('9.9.9\n')
+        self.git('commit', '-qam', 'unrelated edit')
+        self.git('push', '-q', 'origin', 'release/1.2.3', '-f')
+        self.use_existing_release()
+        self.git('fetch', 'origin')
+        before = self.remote_refs()
+        self.write_patch()
+        result = self.create_commit('version')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('do not apply onto release/1.2.3', result.stderr)
+        self.assertEqual(self.remote_refs(), before)
+
+    def test_push_creates_a_new_branch_and_refuses_a_moved_one(self):
+        self.drop_release()
+        self.write_patch()
+        self.assertEqual(self.create_commit('version').returncode, 0)
+        pushed = self.push_release('0' * 40)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.git('fetch', 'origin')
+        self.assertEqual(
+            self.git('rev-parse', 'origin/release/1.2.3'), self.git('rev-parse', 'HEAD')
+        )
+        # The branch exists now, so a push that expects it to be absent fails.
+        self.git('commit', '--allow-empty', '-m', 'other')
+        before = self.remote_refs()
+        pushed = self.push_release('0' * 40)
+        self.assertNotEqual(pushed.returncode, 0)
+        self.assertEqual(self.remote_refs(), before)
 
     def test_prepares_pushes_and_finishes_release(self):
-        self.git('push', 'origin', '--delete', 'release/1.2.3')
-        self.git('switch', 'develop')
-        self.git('branch', '-D', 'release/1.2.3')
+        self.drop_release()
         scripts = self.work / '.github/scripts/release'
         scripts.mkdir(parents=True)
         (scripts / 'prepare.sh').write_text(
@@ -251,84 +571,23 @@ class ReleaseTest(unittest.TestCase):
                 'NEW_VERSION': '1.2.3',
                 'RELEASE_PACKAGE': '',
                 'BASE_SHA': base,
-                'RUNNER_TEMP': self.temp.name,
             },
-            'Upload version changes',
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.git('restore', '--staged', 'version')
         self.git('restore', 'version')
-        result = self.create_commit('version')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.release_sha = self.git('rev-parse', 'HEAD')
-        result = self.run_step(
-            'Push new release branch',
-            {
-                'VERSION': '1.2.3',
-                'RELEASE_TOKEN': 'test-token',
-                'RUNNER_TEMP': self.temp.name,
-            },
-            None,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.finish(base_sha=base)
+        self.assertEqual(self.create_commit('version').returncode, 0)
+        self.release_sha = self.commit_outputs['sha']
+        pushed = self.push_release('0' * 40)
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.git('fetch', 'origin')
+        result = self.finish(expected=self.release_sha)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.git('fetch', 'origin', '--prune', '--tags')
         self.assertEqual(self.git('show', 'origin/main:version'), '1.2.3')
         self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.3')
         self.assertEqual(
             self.git('rev-parse', '1.2.3^{}'), self.git('rev-parse', 'origin/main')
-        )
-        self.assertEqual(
-            self.git('ls-remote', '--heads', 'origin', 'release/1.2.3'), ''
-        )
-
-    def test_finishes_an_already_prepared_release(self):
-        self.git('push', 'origin', '--delete', 'release/1.2.3')
-        self.git('switch', 'develop')
-        self.git('branch', '-D', 'release/1.2.3')
-        scripts = self.work / '.github/scripts/release'
-        scripts.mkdir(parents=True)
-        (scripts / 'prepare.sh').write_text('set -eu\n')
-        (scripts / 'verify.sh').write_text(
-            'set -eu\n[ "$(cat version)" = "$NEW_VERSION" ]\n'
-        )
-        self.git('add', '.github')
-        self.git('commit', '-m', 'add release adapters')
-        self.git('push', 'origin', 'develop')
-        base = self.git('rev-parse', 'HEAD')
-        result = self.run_step(
-            'Prepare and verify version changes',
-            {
-                'OLD_VERSION': '1.2.2',
-                'NEW_VERSION': '1.2.2',
-                'RELEASE_PACKAGE': '',
-                'BASE_SHA': base,
-                'RUNNER_TEMP': self.temp.name,
-                'ALLOW_UNCHANGED': 'true',
-            },
-            'Upload version changes',
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.create_commit('version', 'true', '1.2.2')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.release_sha = self.git('rev-parse', 'HEAD')
-        result = self.run_step(
-            'Push new release branch',
-            {
-                'VERSION': '1.2.2',
-                'RELEASE_TOKEN': 'test-token',
-                'RUNNER_TEMP': self.temp.name,
-            },
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.finish(version='1.2.2', base_sha=base)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.git('fetch', 'origin', '--prune', '--tags')
-        self.assertEqual(self.git('show', 'origin/main:version'), '1.2.2')
-        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.2')
-        self.assertEqual(
-            self.git('rev-parse', '1.2.2^{}'), self.git('rev-parse', 'origin/main')
         )
 
     def test_release_input_validation(self):
@@ -355,109 +614,15 @@ class ReleaseTest(unittest.TestCase):
                         'TAG_PREFIX': prefix,
                         'ALLOW_UNCHANGED': unchanged,
                     },
-                    'Check out source branch without credentials',
                 )
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
 
-    def test_finishes_release_atomically(self):
-        result = self.finish()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.git('fetch', 'origin', '--prune', '--tags')
-        main = self.git('rev-parse', 'origin/main')
-        self.assertEqual(self.git('rev-parse', '1.2.3^{}'), main)
-        self.assertEqual(self.git('cat-file', '-t', '1.2.3'), 'tag')
-        self.assertEqual(self.git('show', 'origin/main:version'), '1.2.3')
-        self.assertEqual(self.git('show', 'origin/develop:version'), '1.2.3')
-        self.assertEqual(self.git('rev-parse', 'origin/main^2'), self.release_sha)
-        self.assertEqual(self.git('rev-parse', 'origin/develop^2'), self.release_sha)
-        self.assertEqual(
-            self.git('ls-remote', '--heads', 'origin', 'release/1.2.3'), ''
-        )
-
-    def test_main_only_release_with_package_tag(self):
-        self.git('push', 'origin', '--delete', 'develop')
-        result = self.finish(source_branch='main', tag_prefix='cosmian_crypto_base/v')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.git('fetch', 'origin', '--tags')
-        self.assertEqual(
-            self.git('rev-parse', 'cosmian_crypto_base/v1.2.3^{}'),
-            self.git('rev-parse', 'origin/main'),
-        )
-
-    def test_existing_tag_preserves_all_remote_refs(self):
-        self.git('tag', '1.2.3')
-        self.git('push', 'origin', 'refs/tags/1.2.3')
-        before = self.git('ls-remote', 'origin')
-        result = self.finish()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('already exists', result.stderr)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
-
-    def test_missing_release_or_invalid_version_preserves_remote_refs(self):
-        before = self.git('ls-remote', 'origin')
-        for version in ('1.2.4', '1.2.3;echo injected'):
-            with self.subTest(version=version):
-                result = self.finish(version)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.git('ls-remote', 'origin'), before)
-
-    def test_invalid_branch_or_tag_prefix_preserves_remote_refs(self):
-        before = self.git('ls-remote', 'origin')
-        for branch, prefix in [('feature', ''), ('main', '../v'), ('main', 'a;id/v')]:
-            with self.subTest(branch=branch, prefix=prefix):
-                result = self.finish(source_branch=branch, tag_prefix=prefix)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.git('ls-remote', 'origin'), before)
-
-    def test_conflicting_develop_preserves_all_remote_refs(self):
-        self.git('switch', 'develop')
-        (self.work / 'version').write_text('conflicting change\n')
-        self.git('commit', '-am', 'conflict')
-        self.git('push', 'origin', 'develop')
-        before = self.git('ls-remote', 'origin')
-        result = self.finish(base_sha=self.git('rev-parse', 'origin/develop'))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('CONFLICT', result.stdout)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
-
-    def test_changed_source_preserves_all_remote_refs(self):
-        self.git('switch', 'develop')
-        (self.work / 'new_file').write_text('new content\n')
-        self.git('add', 'new_file')
-        self.git('commit', '-m', 'advance develop')
-        self.git('push', 'origin', 'develop')
-        before = self.git('ls-remote', 'origin')
-        result = self.finish()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('changed since preparation', result.stderr)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
-
-    def test_rejected_develop_update_preserves_all_remote_refs(self):
-        hook = self.remote / 'hooks/update'
-        hook.write_text('#!/bin/sh\n[ "$1" != "refs/heads/develop" ]\n')
-        hook.chmod(0o755)
-        before = self.git('ls-remote', 'origin')
-        result = self.finish()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.git('ls-remote', 'origin'), before)
-
-    def test_deletion_hook_rejects_moved_release_branch(self):
-        result = self.finish()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        hook = Path(self.temp.name) / 'release-hooks/pre-push'
-        env = os.environ | {
-            'EXPECTED_RELEASE_REF': 'refs/heads/release/1.2.3',
-            'EXPECTED_RELEASE_SHA': self.release_sha,
-        }
-        result = subprocess.run(
-            [str(hook), 'origin', str(self.remote)],
-            input=f'(delete) {"0" * 40} refs/heads/release/1.2.3 {"f" * 40}\n',
-            env=env,
-            text=True,
-            capture_output=True,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('changed during finalization', result.stderr)
+    def test_releases_are_queued_never_cancelled(self):
+        contents = WORKFLOW.read_text()
+        block = contents.split('\nconcurrency:\n', 1)[1].split('\n\njobs:', 1)[0]
+        self.assertIn('queue: max', block)
+        self.assertIn('cancel-in-progress: false', block)
+        self.assertIn('${{ github.repository }}', block)
 
 
 if __name__ == '__main__':

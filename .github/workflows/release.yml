@@ -26,6 +26,9 @@ name: Finish a Git-flow release
 #     secrets:
 #       token: ${{ secrets.RELEASE_TOKEN }}
 #
+# The caller must NOT define its own `concurrency` for this job: this workflow
+# queues releases of a repository (queue: max, nothing is cancelled).
+#
 # The caller provides .github/scripts/release/prepare.sh and verify.sh. Both
 # receive OLD_VERSION, NEW_VERSION and RELEASE_PACKAGE as environment variables.
 # prepare.sh updates files and verify.sh tests the result. List every changed
@@ -36,11 +39,26 @@ name: Finish a Git-flow release
 # release branch. Its successful run for the candidate commit is required.
 # The caller owns publication triggered by the tag.
 # The token must be able to push to main, develop and tags, bypass branch protection where
-# required, and trigger downstream tag workflows. Do not update the release
-# branch while finalization is running.
+# required, and trigger downstream tag workflows.
 #
-# If a run fails after creating the release branch, inspect and recover it
-# manually before retrying. Existing branches and tags are never overwritten.
+# Release flow (same as the KMS): release/X.Y.Z is created from the source branch,
+# validated, merged into main with the exact tree of the release branch, tagged,
+# merged into develop, then deleted.
+#
+# Restarting after a failure: run the workflow again with the same inputs.
+# - Release branch already exists: the version changes are applied onto it
+#   (skipped when already present). Push a fix commit to the branch first if its
+#   CI failed: the new tip is validated.
+# - Every finalization step is skipped when already done: merge into main
+#   (release already an ancestor), tag (already on the remote), merge into develop,
+#   branch deletion.
+# - Tag already pushed and release branch still present: the preparation is skipped
+#   and only the remaining finalization steps run.
+# Nothing is ever force-pushed and no tag or existing branch is deleted or moved,
+# except deleting the finished release branch at the end.
+# main must hold no commit (merge commits aside) that is absent from the release
+# branch: the tree of the release replaces the tree of main, so merge main into the
+# source branch first.
 on:
   workflow_call:
     inputs:
@@ -81,20 +99,22 @@ on:
         description: Token permitted to push branches and tags and trigger workflows
         required: true
 
+# Releases of one repository run one after the other and are never cancelled.
 concurrency:
   group: git-flow-release-${{ github.repository }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  prepare:
-    name: Prepare and verify release
+  plan:
+    name: Plan the release
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
-      base-sha: ${{ steps.base.outputs.sha }}
-      main-sha: ${{ steps.base.outputs.main-sha }}
+      resume: ${{ steps.plan.outputs.resume }}
+      base-sha: ${{ steps.plan.outputs.sha }}
     steps:
       - name: Validate release inputs
         env:
@@ -143,31 +163,60 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Capture source commit
-        id: base
+      # A pushed tag with a remaining release branch means a previous run failed
+      # while finalizing: only the missing finalization steps must run.
+      - name: Detect a release to resume
+        id: plan
         env:
           VERSION: ${{ inputs.version }}
           TAG_PREFIX: ${{ inputs.tag-prefix }}
         run: |
           set -euo pipefail
-          if git show-ref --verify --quiet "refs/tags/$TAG_PREFIX$VERSION"; then
-            echo "Release tag already exists." >&2; exit 1
+          tag="$TAG_PREFIX$VERSION"
+          release="refs/remotes/origin/release/$VERSION"
+          resume=false
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            git show-ref --verify --quiet "$release" || {
+              echo "Release $tag already exists and its branch is gone: nothing to resume." >&2
+              exit 1
+            }
+            git merge-base --is-ancestor "$release" "refs/tags/$tag^{commit}" || {
+              echo "Tag $tag does not contain release/$VERSION; resolve manually." >&2
+              exit 1
+            }
+            resume=true
           fi
-          if git show-ref --verify --quiet "refs/remotes/origin/release/$VERSION"; then
-            echo "Release branch already exists." >&2; exit 1
-          fi
+          echo "resume=$resume" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "main-sha=$(git rev-parse refs/remotes/origin/main)" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: Prepare and verify release
+    needs: plan
+    if: needs.plan.outputs.resume != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source branch without credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source-branch }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Prepare and verify version changes
         env:
           OLD_VERSION: ${{ inputs.old-version }}
           NEW_VERSION: ${{ inputs.version }}
           RELEASE_PACKAGE: ${{ inputs.package }}
-          BASE_SHA: ${{ steps.base.outputs.sha }}
+          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
           ALLOW_UNCHANGED: ${{ inputs.already-prepared }}
         run: |
           set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || {
+            echo "Source branch changed since planning; restart the release." >&2; exit 1;
+          }
           bash .github/scripts/release/prepare.sh
           bash .github/scripts/release/verify.sh
           [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || {
@@ -187,8 +236,8 @@ jobs:
           if-no-files-found: error
 
   create-branch:
-    name: Create release branch
-    needs: prepare
+    name: Create or update release branch
+    needs: [plan, prepare]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -209,22 +258,45 @@ jobs:
           name: release-patch
           path: ${{ runner.temp }}
 
+      # An existing release branch (restart) receives the changes on top of its tip:
+      # already present changes are skipped, a conflict stops the run.
       - name: Validate and commit version changes without credentials
         id: commit
         env:
           VERSION: ${{ inputs.version }}
           ALLOWED_PATHS: ${{ inputs.allowed-paths }}
-          BASE_SHA: ${{ needs.prepare.outputs.base-sha }}
+          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
           ALLOW_UNCHANGED: ${{ inputs.already-prepared }}
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || {
             echo "Source branch changed since preparation; restart the release." >&2; exit 1;
           }
-          if [[ -s "$RUNNER_TEMP/release.patch" ]]; then
-            git apply --index "$RUNNER_TEMP/release.patch"
-          elif [[ "$ALLOW_UNCHANGED" != true ]]; then
+          release="release/$VERSION"
+          patch="$RUNNER_TEMP/release.patch"
+          if [[ ! -s "$patch" && "$ALLOW_UNCHANGED" != true ]]; then
             echo "Empty release patch without already-prepared opt-in." >&2; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          existing=false
+          old_sha=0000000000000000000000000000000000000000
+          if git show-ref --verify --quiet "refs/remotes/origin/$release"; then
+            existing=true
+            old_sha="$(git rev-parse "refs/remotes/origin/$release")"
+            git switch -c "$release" "refs/remotes/origin/$release"
+          else
+            git switch -c "$release"
+          fi
+          if [[ -s "$patch" ]]; then
+            if [[ "$existing" == true ]] && git apply --reverse --check "$patch" 2>/dev/null; then
+              echo "The version changes are already on $release."
+            else
+              git apply --index "$patch" || {
+                echo "The version changes do not apply onto $release; resolve manually." >&2
+                exit 1
+              }
+            fi
           fi
           python3 - <<'PY'
           import os
@@ -236,8 +308,6 @@ jobs:
               ["git", "diff", "--cached", "--name-status", "--no-renames", "-z"]
           ).split(b"\0")
           entries = list(zip(result[0::2], result[1::2]))
-          if not entries and os.environ["ALLOW_UNCHANGED"] != "true":
-              sys.exit("No version changes found.")
           for status, raw_path in entries:
               path = os.fsdecode(raw_path)
               if status not in (b"A", b"M", b"D") or path not in allowed:
@@ -251,25 +321,35 @@ jobs:
               if not entry.startswith((b"100644 ", b"100755 ")):
                   sys.exit(f"Release change must be a regular file: {path!r}")
           PY
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git switch -c "release/$VERSION"
-          git commit --allow-empty -m "build: prepare release $VERSION"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$existing" != true ]]; then
+            git commit --allow-empty -m "build: prepare release $VERSION"
+          elif ! git diff --cached --quiet; then
+            git commit -m "build: prepare release $VERSION"
+          fi
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "old-sha=$old_sha"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Push new release branch
+      - name: Push release branch
         env:
           VERSION: ${{ inputs.version }}
           RELEASE_TOKEN: ${{ secrets.token }}
+          OLD_SHA: ${{ steps.commit.outputs.old-sha }}
         run: |
           set -euo pipefail
           release="release/$VERSION"
+          if [[ "$(git rev-parse HEAD)" == "$OLD_SHA" ]]; then
+            echo "$release is already up to date."
+            exit 0
+          fi
           encoded="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
           echo "::add-mask::$encoded"
           git_auth() {
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded" GIT_TERMINAL_PROMPT=0 git "$@"
           }
+          # The remote branch must still be where this run found it (absent or at OLD_SHA).
           mkdir -p "$RUNNER_TEMP/create-hooks"
           cat > "$RUNNER_TEMP/create-hooks/pre-push" <<'HOOK'
           #!/usr/bin/env bash
@@ -278,8 +358,8 @@ jobs:
           while read -r local_ref local_sha remote_ref remote_sha; do
             if [[ "$remote_ref" == "$EXPECTED_RELEASE_REF" ]]; then
               found=true
-              if [[ "$remote_sha" != 0000000000000000000000000000000000000000 ]]; then
-                echo "Release branch already exists." >&2
+              if [[ "$remote_sha" != "$EXPECTED_OLD_SHA" ]]; then
+                echo "Release branch changed during preparation." >&2
                 exit 1
               fi
             fi
@@ -287,9 +367,9 @@ jobs:
           [[ "$found" == true ]] || { echo "Release branch missing from push." >&2; exit 1; }
           HOOK
           chmod +x "$RUNNER_TEMP/create-hooks/pre-push"
-          git config core.hooksPath "$RUNNER_TEMP/create-hooks"
           export EXPECTED_RELEASE_REF="refs/heads/$release"
-          git_auth push origin "HEAD:refs/heads/$release"
+          export EXPECTED_OLD_SHA="$OLD_SHA"
+          git_auth -c core.hooksPath="$RUNNER_TEMP/create-hooks" push origin "HEAD:refs/heads/$release"
 
   validate-branch:
     name: Validate release branch
@@ -346,35 +426,50 @@ jobs:
 
   finish:
     name: Finish release
-    needs: [prepare, create-branch, validate-branch]
+    needs: [plan, create-branch, validate-branch]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.resume == 'true' || needs.validate-branch.result == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      VERSION: ${{ inputs.version }}
+      SOURCE_BRANCH: ${{ inputs.source-branch }}
+      TAG_PREFIX: ${{ inputs.tag-prefix }}
+      EXPECTED_COMMIT: ${{ needs.create-branch.outputs.release-sha }}
     steps:
       - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
-          token: ${{ secrets.token }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Finish release
-        shell: bash
-        env:
-          VERSION: ${{ inputs.version }}
-          SOURCE_BRANCH: ${{ inputs.source-branch }}
-          TAG_PREFIX: ${{ inputs.tag-prefix }}
-          RELEASE_TOKEN: ${{ secrets.token }}
-          EXPECTED_COMMIT: ${{ needs.create-branch.outputs.release-sha }}
-          BASE_SHA: ${{ needs.prepare.outputs.base-sha }}
-          MAIN_SHA: ${{ needs.prepare.outputs.main-sha }}
-          VALIDATION_WORKFLOW: ${{ inputs.validation-workflow }}
+      - name: Prepare git authentication
         run: |
           set -euo pipefail
-          : "${MAIN_SHA:?}" "${BASE_SHA:?}" "${EXPECTED_COMMIT:?}"
+          cat > "$RUNNER_TEMP/git-auth.sh" <<'AUTH'
+          git_auth() {
+            local encoded
+            encoded="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::$encoded"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded" GIT_TERMINAL_PROMPT=0 git "$@"
+          }
+          AUTH
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      # Fails before any ref is changed when the release cannot be finalized.
+      - name: Verify the release state
+        env:
+          RELEASE_TOKEN: ${{ secrets.token }}
+          RESUME: ${{ needs.plan.outputs.resume }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/git-auth.sh"
           if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "Expected version in X.Y.Z format." >&2
             exit 1
@@ -388,63 +483,112 @@ jobs:
             exit 1
           fi
           release="release/$VERSION"
-          tag="$TAG_PREFIX$VERSION"
-          encoded="$(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 | tr -d '\n')"
-          echo "::add-mask::$encoded"
-          git_auth() {
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded" GIT_TERMINAL_PROMPT=0 git "$@"
-          }
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
           refs=(+refs/heads/main:refs/remotes/origin/main
             "+refs/heads/$release:refs/remotes/origin/$release")
           if [[ "$SOURCE_BRANCH" == develop ]]; then
             refs+=(+refs/heads/develop:refs/remotes/origin/develop)
           fi
           git_auth fetch origin "${refs[@]}" --tags
-          if [[ "$(git rev-parse refs/remotes/origin/main)" != "$MAIN_SHA" ||
-                "$(git rev-parse "refs/remotes/origin/$SOURCE_BRANCH")" != "$BASE_SHA" ]]; then
-            echo "Source or main changed since preparation; no refs were changed." >&2
+          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
+          if [[ "$RESUME" != true && "$release_sha" != "$EXPECTED_COMMIT" ]]; then
+            echo "$release changed after validation; no refs were changed." >&2
+            exit 1
+          fi
+          if [[ "$SOURCE_BRANCH" == develop ]] &&
+             ! git merge-base --is-ancestor "$release_sha" refs/remotes/origin/develop &&
+             ! git merge-tree --write-tree --quiet refs/remotes/origin/develop "$release_sha" >/dev/null; then
+            echo "$release conflicts with develop; merge them manually, then restart." >&2
             exit 1
           fi
 
-          if git show-ref --verify --quiet "refs/tags/$tag"; then
-            echo "Tag $tag already exists; no refs were changed." >&2
+      # main takes the exact tree of the release (like the KMS): main only holds previous
+      # releases, whose files would conflict with the regenerated ones.
+      - name: Merge the release into main
+        env:
+          RELEASE_TOKEN: ${{ secrets.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/git-auth.sh"
+          release="release/$VERSION"
+          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
+          if git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main; then
+            echo "main already contains $release; skipping."
+            exit 0
+          fi
+          extra="$(git log --no-merges --format='%h %s' "$release_sha..refs/remotes/origin/main")"
+          if [[ -n "$extra" ]]; then
+            echo "main has commits absent from $release; merge main into the source branch first:" >&2
+            echo "$extra" >&2
             exit 1
+          fi
+          git switch --detach refs/remotes/origin/main
+          git merge --no-ff --no-commit -s ours "$release_sha"
+          git read-tree -u --reset "$release_sha"
+          git commit -m "build: merge $release into main"
+          git diff --quiet HEAD "$release_sha" || {
+            echo "The merged tree differs from the validated release." >&2
+            exit 1
+          }
+          git_auth push origin HEAD:refs/heads/main
+          echo "Merged $release into main."
+
+      - name: Tag the release
+        env:
+          RELEASE_TOKEN: ${{ secrets.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/git-auth.sh"
+          release="release/$VERSION"
+          tag="$TAG_PREFIX$VERSION"
+          if git_auth ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Tag $tag already exists; skipping."
+            exit 0
+          fi
+          git_auth fetch origin +refs/heads/main:refs/remotes/origin/main
+          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
+          # The first main commit that contains the release, even if main moved since.
+          merge_sha="$(git rev-list --first-parent --ancestry-path \
+            "$release_sha..refs/remotes/origin/main" | tail -n 1)"
+          [[ -n "$merge_sha" ]] || {
+            echo "main does not contain $release; refusing to tag." >&2
+            exit 1
+          }
+          git tag -a "$tag" -m "Release $tag" "$merge_sha"
+          git_auth push origin "refs/tags/$tag"
+          echo "Tagged $tag on $merge_sha."
+
+      - name: Merge the release into develop
+        if: inputs.source-branch == 'develop'
+        env:
+          RELEASE_TOKEN: ${{ secrets.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/git-auth.sh"
+          release="release/$VERSION"
+          git_auth fetch origin +refs/heads/develop:refs/remotes/origin/develop
+          release_sha="$(git rev-parse "refs/remotes/origin/$release")"
+          if git merge-base --is-ancestor "$release_sha" refs/remotes/origin/develop; then
+            echo "develop already contains $release; skipping."
+            exit 0
+          fi
+          git switch --detach refs/remotes/origin/develop
+          git merge --no-ff -m "build: merge $release into develop" "$release_sha"
+          git_auth push origin HEAD:refs/heads/develop
+          echo "Merged $release into develop."
+
+      - name: Delete the finished release branch
+        env:
+          RELEASE_TOKEN: ${{ secrets.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/git-auth.sh"
+          release="release/$VERSION"
+          if ! git_auth ls-remote --exit-code --heads origin "refs/heads/$release" >/dev/null 2>&1; then
+            echo "$release is already deleted; skipping."
+            exit 0
           fi
           release_sha="$(git rev-parse "refs/remotes/origin/$release")"
-          if [[ "$release_sha" != "$EXPECTED_COMMIT" ]]; then
-            echo "$release changed after preparation; no refs were changed." >&2
-            exit 1
-          fi
-          if git merge-base --is-ancestor "$release_sha" refs/remotes/origin/main; then
-            echo "$release is already contained in main; refusing to tag an unrelated commit." >&2
-            exit 1
-          fi
-
-          git switch --detach refs/remotes/origin/main
-          git merge --no-ff --no-edit "$release_sha"
-          main_sha="$(git rev-parse HEAD)"
-          if [[ -n "$VALIDATION_WORKFLOW" &&
-                "$(git rev-parse "$main_sha^{tree}")" != "$(git rev-parse "$release_sha^{tree}")" ]]; then
-            echo "Merged tree differs from the validated candidate; merge main into the source branch first." >&2
-            exit 1
-          fi
-          git tag -a "$tag" -m "Release $tag" "$main_sha"
-
-          updates=("$main_sha:refs/heads/main" "refs/tags/$tag:refs/tags/$tag")
-          if [[ "$SOURCE_BRANCH" == develop ]]; then
-            git switch --detach refs/remotes/origin/develop
-            if ! git merge-base --is-ancestor "$release_sha" HEAD; then
-              git merge --no-ff --no-edit "$release_sha"
-            fi
-            develop_sha="$(git rev-parse HEAD)"
-            updates+=("$develop_sha:refs/heads/develop")
-          fi
-
-          # Check the ref advertised to this very push, not an earlier ls-remote.
+          # The branch must still be where this run left it.
           mkdir -p "$RUNNER_TEMP/release-hooks"
           cat > "$RUNNER_TEMP/release-hooks/pre-push" <<'HOOK'
           #!/usr/bin/env bash
@@ -465,10 +609,13 @@ jobs:
           fi
           HOOK
           chmod +x "$RUNNER_TEMP/release-hooks/pre-push"
-          git config core.hooksPath "$RUNNER_TEMP/release-hooks"
           export EXPECTED_RELEASE_REF="refs/heads/$release"
           export EXPECTED_RELEASE_SHA="$release_sha"
-          updates+=(":refs/heads/$release")
-          git_auth push --atomic origin "${updates[@]}"
-          printf 'Merged %s into main%s, tagged %s and deleted the release branch.\n' \
-            "$release" "$([[ "$SOURCE_BRANCH" == develop ]] && printf ' and develop')" "$tag" >> "$GITHUB_STEP_SUMMARY"
+          git_auth -c core.hooksPath="$RUNNER_TEMP/release-hooks" push origin ":refs/heads/$release"
+          echo "Deleted $release."
+
+      - name: Summary
+        run: |
+          printf 'Release %s finished: merged into main%s, tagged %s, branch deleted.\n' \
+            "$VERSION" "$([[ "$SOURCE_BRANCH" == develop ]] && printf ' and develop')" \
+            "$TAG_PREFIX$VERSION" >> "$GITHUB_STEP_SUMMARY"
