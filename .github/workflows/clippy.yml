@@ -11,6 +11,13 @@ on:
         required: false
         type: string
         default: x86_64-unknown-linux-gnu
+      rustfmt-toolchain:
+        description: >-
+          Toolchain that runs `cargo fmt`, such as a dated nightly for nightly-only rustfmt options. Defaults to the
+          caller's rust-toolchain.toml, which Clippy always uses.
+        required: false
+        type: string
+        default: ""
 
 jobs:
   clippy:
@@ -37,9 +44,17 @@ jobs:
           set -ex
           ${{ inputs.prerequisites }}
 
+      - name: Install the rustfmt toolchain
+        if: ${{ inputs.rustfmt-toolchain }}
+        env:
+          TOOLCHAIN: ${{ inputs.rustfmt-toolchain }}
+        run: rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
+
       # Ensure all code has been formatted with rustfmt
       - name: Check formatting
-        run: cargo fmt --all -- --check --color always
+        env:
+          TOOLCHAIN: ${{ inputs.rustfmt-toolchain }}
+        run: cargo ${TOOLCHAIN:+"+$TOOLCHAIN"} fmt --all -- --check --color always
 
       - name: Static analysis
         run: cargo clippy --workspace --all-targets -- -D warnings
