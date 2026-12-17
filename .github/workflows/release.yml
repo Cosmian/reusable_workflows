@@ -1,5 +1,5 @@
 ---
-name: Finish a Git-flow release
+name: Git-flow release
 
 # Caller example:
 #
@@ -24,7 +24,7 @@ name: Finish a Git-flow release
 #         Cargo.toml
 #         Cargo.lock
 #     secrets:
-#       token: ${{ secrets.RELEASE_TOKEN }}
+#       token: ${{ secrets.PAT_TOKEN }}
 #
 # The caller must NOT define its own `concurrency` for this job: this workflow
 # queues releases of a repository (queue: max, nothing is cancelled).
@@ -38,8 +38,10 @@ name: Finish a Git-flow release
 # validation-workflow may name an existing workflow triggered by pushes to the
 # release branch. Its successful run for the candidate commit is required.
 # The caller owns publication triggered by the tag.
-# The token must be able to push to main, develop and tags, bypass branch protection where
-# required, and trigger downstream tag workflows.
+# The token (the Cosmian organization secret PAT_TOKEN) must be a personal access token,
+# not GITHUB_TOKEN: pushes made with GITHUB_TOKEN do not trigger the tag workflows.
+# It needs write access to the contents and workflows of the calling repository, and
+# its owner must be allowed to bypass the protection of main and develop.
 #
 # Release flow (same as the KMS): release/X.Y.Z is created from the source branch,
 # validated, merged into main with the exact tree of the release branch, tagged,
