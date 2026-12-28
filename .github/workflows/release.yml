@@ -1,0 +1,219 @@
+---
+name: Git-flow release
+
+# Caller example:
+#
+# on:
+#   workflow_dispatch:
+#     inputs:
+#       old-version:
+#         description: Current release version
+#         required: true
+#         type: string
+#       version:
+#         description: Prepared release version (X.Y.Z)
+#         required: true
+#         type: string
+# jobs:
+#   release:
+#     uses: Cosmian/reusable_workflows/.github/workflows/release.yml@develop
+#     with:
+#       old-version: ${{ inputs.old-version }}
+#       version: ${{ inputs.version }}
+#       allowed-paths: |
+#         Cargo.toml
+#         Cargo.lock
+#     secrets:
+#       token: ${{ secrets.PAT_TOKEN }}
+#
+# The caller must NOT define its own `concurrency` for this job: this workflow
+# queues releases of a repository (queue: max, nothing is cancelled).
+#
+# The caller provides .github/scripts/release/prepare.sh and verify.sh. Both
+# receive OLD_VERSION, NEW_VERSION and RELEASE_PACKAGE as environment variables.
+# prepare.sh updates files and verify.sh tests the result. List every changed
+# file in allowed-paths. verify.sh must fail if preparation or release checks fail.
+# Set already-prepared to true only when the target version is already present;
+# verify.sh must then confirm the current package version equals NEW_VERSION.
+# validation-workflow may name an existing workflow triggered by pushes to the
+# release branch. Its successful run for the candidate commit is required.
+# The caller owns publication triggered by the tag.
+# The token (the Cosmian organization secret PAT_TOKEN) must be a personal access token,
+# not GITHUB_TOKEN: pushes made with GITHUB_TOKEN do not trigger the tag workflows.
+# It needs write access to the contents and workflows of the calling repository, and
+# its owner must be allowed to bypass the protection of main and develop.
+#
+# Release flow (same as the KMS): release/X.Y.Z is created from the source branch,
+# validated, merged into main with the exact tree of the release branch, tagged,
+# merged into develop, then deleted.
+#
+# Restarting after a failure: run the workflow again with the same inputs.
+# - Release branch already exists: the version changes are applied onto it
+#   (skipped when already present). Push a fix commit to the branch first if its
+#   CI failed: the new tip is validated.
+# - Every finalization step is skipped when already done: merge into main
+#   (release already an ancestor), tag (already on the remote), merge into develop,
+#   branch deletion.
+# - Tag already pushed and release branch still present: the preparation is skipped
+#   and only the remaining finalization steps run.
+# Nothing is ever force-pushed and no tag or existing branch is deleted or moved,
+# except deleting the finished release branch at the end.
+# main must hold no commit (merge commits aside) that is absent from the release
+# branch: the tree of the release replaces the tree of main, so merge main into the
+# source branch first.
+#
+# This file chains release-prepare.yml, a validation job and release-finish.yml.
+# A caller that must run its own jobs on release/X.Y.Z between preparation and
+# finalization (generated files, platform builds, publication checks) calls the two
+# halves directly, declares the same `concurrency` group, and passes
+# ignored-main-commits / generated-paths to release-finish.yml.
+on:
+  workflow_call:
+    inputs:
+      old-version:
+        description: Current version in X.Y.Z format
+        required: true
+        type: string
+      version:
+        description: New release version in X.Y.Z format
+        required: true
+        type: string
+      already-prepared:
+        description: Release the current version without requiring a version bump
+        default: false
+        type: boolean
+      validation-workflow:
+        description: Optional existing push workflow filename to validate the release branch
+        default: ''
+        type: string
+      package:
+        description: Optional package to prepare and validate
+        default: ''
+        type: string
+      allowed-paths:
+        description: Newline-separated exact paths that preparation may change
+        required: true
+        type: string
+      source-branch:
+        description: Branch from which the release was prepared (main or develop)
+        default: develop
+        type: string
+      tag-prefix:
+        description: Empty, v, or crate-name/v
+        default: ''
+        type: string
+    secrets:
+      token:
+        description: Token permitted to push branches and tags and trigger workflows
+        required: true
+
+# Releases of one repository run one after the other and are never cancelled.
+concurrency:
+  group: git-flow-release-${{ github.repository }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  check-inputs:
+    name: Check workflow inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Validate the validation workflow filename
+        env:
+          VALIDATION_WORKFLOW: ${{ inputs.validation-workflow }}
+        run: |
+          set -euo pipefail
+          [[ -z "$VALIDATION_WORKFLOW" || "$VALIDATION_WORKFLOW" =~ ^[a-zA-Z0-9_.-]+\.ya?ml$ ]] || {
+            echo "Invalid validation workflow filename." >&2; exit 1;
+          }
+
+  prepare:
+    name: Prepare
+    needs: check-inputs
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-prepare.yml
+    with:
+      old-version: ${{ inputs.old-version }}
+      version: ${{ inputs.version }}
+      already-prepared: ${{ inputs.already-prepared }}
+      package: ${{ inputs.package }}
+      allowed-paths: ${{ inputs.allowed-paths }}
+      source-branch: ${{ inputs.source-branch }}
+      tag-prefix: ${{ inputs.tag-prefix }}
+    secrets:
+      token: ${{ secrets.token }}
+
+  validate-branch:
+    name: Validate release branch
+    needs: prepare
+    if: needs.prepare.outputs.resume != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for candidate CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          WORKFLOW: ${{ inputs.validation-workflow }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.release-sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$WORKFLOW" ]]; then
+            echo "No candidate CI workflow configured."
+            exit 0
+          fi
+          run_id=""
+          for attempt in {1..60}; do
+            runs="$(gh api --method GET "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs" \
+              -f event=push -f branch="release/$VERSION" -f head_sha="$EXPECTED_COMMIT" -F per_page=100)"
+            run_id="$(jq -r --arg sha "$EXPECTED_COMMIT" \
+              '[.workflow_runs[] | select(.head_sha == $sha)][0].id // empty' <<< "$runs")"
+            [[ -z "$run_id" ]] || break
+            sleep 10
+          done
+          [[ -n "$run_id" ]] || {
+            echo "No candidate CI run found for $EXPECTED_COMMIT." >&2; exit 1
+          }
+          for attempt in {1..600}; do
+            result="$(gh api "repos/$GH_REPO/actions/runs/$run_id")"
+            jq -e --arg sha "$EXPECTED_COMMIT" '.head_sha == $sha' <<< "$result" >/dev/null
+            if [[ "$(jq -r '.status' <<< "$result")" == completed ]]; then
+              jq -e '.conclusion == "success"' <<< "$result" >/dev/null || {
+                echo "Candidate CI did not succeed." >&2; exit 1
+              }
+              jobs="$(gh api --paginate --slurp --method GET \
+                "repos/$GH_REPO/actions/runs/$run_id/jobs" -F per_page=100)"
+              jq -e '[.[].jobs[] | select(.conclusion == "success")] | length > 0' \
+                <<< "$jobs" >/dev/null || {
+                echo "Candidate CI did not run any successful jobs." >&2; exit 1
+              }
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "Timed out waiting for candidate CI after $attempt attempts." >&2
+          exit 1
+
+  finish:
+    name: Finish
+    needs: [prepare, validate-branch]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.resume == 'true' || needs.validate-branch.result == 'success')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-finish.yml
+    with:
+      version: ${{ inputs.version }}
+      source-branch: ${{ inputs.source-branch }}
+      tag-prefix: ${{ inputs.tag-prefix }}
+      resume: ${{ needs.prepare.outputs.resume }}
+      expected-commit: ${{ needs.prepare.outputs.release-sha }}
+    secrets:
+      token: ${{ secrets.token }}
